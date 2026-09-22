@@ -180,7 +180,6 @@ class TestEndToEndReleaseFlow:
             expected_message_context=message_context,
             expected_system_name=decision.system_name,
             expected_service_name=decision.service_name,
-            expected_revision=decision.routing_config_revision,
         )
 
         # Step 3: prepare 审批工单
@@ -550,7 +549,6 @@ class TestRoutingTicketIntegrity:
             expected_message_context=message_context,
             expected_system_name=decision.system_name,
             expected_service_name=decision.service_name,
-            expected_revision=decision.routing_config_revision,
         )
 
         # 篡改 hash 验证失败
@@ -559,7 +557,6 @@ class TestRoutingTicketIntegrity:
             expected_message_context=_matrix_context(room_id, event_id, tampered_hash),
             expected_system_name=decision.system_name,
             expected_service_name=decision.service_name,
-            expected_revision=decision.routing_config_revision,
         )
 
     def test_ticket_rejects_wrong_room(self, db):
@@ -588,7 +585,6 @@ class TestRoutingTicketIntegrity:
             ),
             expected_system_name=decision.system_name,
             expected_service_name=decision.service_name,
-            expected_revision=decision.routing_config_revision,
         )
 
     def test_routing_config_revision_changes_with_config(self, db):

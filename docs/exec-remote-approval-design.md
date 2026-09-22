@@ -506,6 +506,8 @@ if tool_def.name == "ops.approval.prepare_exec" and not settings.get("allow_exec
 
 **7）顺带修正单工单回执标题重复。** `_approval_reply_template` 中 `noun = "审批工单"` 与标题前缀 `"OPS 审批"` 叠加成"OPS 审批**审批**工单已创建"，为单工单类（EXEC_REMOTE / FILE_UPLOAD / SERVICE_CONTROL）的既有文案瑕疵；改为 `noun = "工单"`。已确认无测试依赖该字符串。
 
+**8）部分失败未按设计置 `FAILED`（2026-09-21 修复）。** 设计稿 §4.4 与 §7 用例 10 明确「部分失败 → 保留全部逐目标明细，工单置 `FAILED`」，但 `_execute_exec_remote` 原实现只把明细放进返回值、不抛错，`ApprovalExecutor.execute` 因此把工单收成 `SUCCEEDED`（假绿）。§7 矩阵 #10 此前只被 `_execute_exec_remote` 的私有用例覆盖（断言返回 dict），**工单状态从未被端到端验证**，偏差长期未被发现。同族问题：单工单 `_execute_service_control`（SERVICE_CONTROL）同样是「返回明细不抛错」，`FILE_UPLOAD` 是唯一正确抛错的分支。现已统一为：任一台未成功即抛 `MultiTargetExecutionError`（携带 `execution_result`），工单置 `FAILED`，逐机 `command` / `exit_code` / `stdout` / `stderr` 完整保留；失败分支同步写入 `OperationJob.result_json`（原先失败不写，审计链任务节点只剩一句 `error_message`）。回归：`test_qclaw_approval_executor.py::test_executor_marks_exec_remote_partial_failure_failed`（§7 #10 端到端）、`test_executor_marks_service_control_partial_failure_failed`，以及 `test_exec_remote_approval.py` 的两个执行器用例。
+
 ### 11.3 实际改动清单
 
 | 文件 | 改动 |

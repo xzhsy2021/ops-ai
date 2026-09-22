@@ -304,7 +304,6 @@ def test_verify_ticket_rejects_signed_non_object_payload(monkeypatch):
         _message_context(),
         "crypto-trader",
         "strategy",
-        "revision",
     )
 
 

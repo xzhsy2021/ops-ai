@@ -35,6 +35,8 @@ TOLERANCES = [
 # 硬性禁止（违反会被服务端拒绝）
 FORBIDDEN = [
     "ops.approval.prepare_plan 前必须先调 ops.routing.resolve_message_target 换取 routing_ticket（15 分钟有效）",
+    "prepare_* 的 routing_ticket 优先传 resolve 返回的 ticket_ref 短引用（形如 ref:xxxxxxxx，约 26 字符）：完整票据 800+ 字符，逐字节复述偶发抄错 1 个字符即验签失败（2026-09-16 实测 5 次里 4 次）；短引用由 OPS 查表还原票据，校验完全一致",
+    "若票据校验失败提示「签名校验未通过」，不要重抄同一串长票据：重新调 resolve 拿新的 ticket_ref 再 prepare",
     "禁止为 MATRIX_PULL 单独创建第二个计划/第二个审批——拉取与部署必须一个计划一次审批",
     "禁止把附件包的 SHA-256 当作消息摘要填进 content_sha256（包校验值只用于 FILE_UPLOAD 步骤参数）",
     "禁止在 resolve 之后停下输出中间状态（如'票据已签发但尚未创建计划'）——Step 链路必须同轮推进到等待审批",
@@ -180,7 +182,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                 "purpose": "创建审批计划（一次审批覆盖上传+更新）",
                 "args_hint": {
                     "message_context": "<resolve 返回的 message_context 原样>",
-                    "routing_ticket": "<resolve 返回的 ticket>",
+                    "routing_ticket": "<resolve 返回的 ticket_ref 短引用，形如 ref:xxxxxxxx（推荐）；也可传 ticket 完整票据>",
                     "system_name": "<resolve 返回的 system_name>",
                     "environment": "test",
                     "steps": "见 steps_template（FILE_UPLOAD + SERVICE_CONTROL 两步，依赖链）",
@@ -264,7 +266,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                 "purpose": "创建重启审批计划",
                 "args_hint": {
                     "message_context": "<resolve 返回值原样>",
-                    "routing_ticket": "<resolve.ticket>",
+                    "routing_ticket": "<resolve 返回的 ticket_ref 短引用，形如 ref:xxxxxxxx（推荐）；也可传 ticket 完整票据>",
                     "system_name": "<resolve.system_name>",
                     "environment": "test",
                     "steps": "单步 SERVICE_CONTROL：control_action=restart + system_name/service_name（见 facts）+ targets",
@@ -300,7 +302,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                 "purpose": "一次审批覆盖拉取+发布",
                 "args_hint": {
                     "message_context": "<resolve 返回值原样>",
-                    "routing_ticket": "<resolve.ticket>",
+                    "routing_ticket": "<resolve 返回的 ticket_ref 短引用，形如 ref:xxxxxxxx（推荐）；也可传 ticket 完整票据>",
                     "system_name": "<resolve.system_name>",
                     "environment": "test",
                     "steps": "step-1-pull → MATRIX_PULL（room_id/sender 可省，回退计划上下文）；step-2 → RELEASE，dependencies=[step-1-pull]",
@@ -364,7 +366,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                 "purpose": "一次审批覆盖全链（拉取入库 + 逐台蓝绿更新）",
                 "args_hint": {
                     "message_context": "<resolve 返回>",
-                    "routing_ticket": "<resolve 返回 ticket>",
+                    "routing_ticket": "<resolve 返回的 ticket_ref 短引用，形如 ref:xxxxxxxx（推荐）；也可传 ticket 完整票据>",
                     "system_name": "dovo",
                     "service_name": "dovo-<REGION>",
                     "environment": "test",
@@ -446,7 +448,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                 "purpose": "一次审批覆盖全链（拉取 + 上传 /data/www + www.sh 执行）",
                 "args_hint": {
                     "message_context": "<resolve 返回>",
-                    "routing_ticket": "<resolve ticket>",
+                    "routing_ticket": "<resolve 返回的 ticket_ref 短引用，形如 ref:xxxxxxxx（推荐）；也可传 ticket 完整票据>",
                     "system_name": "dovo",
                     "service_name": "dovo-web",
                     "environment": "test",
@@ -534,7 +536,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                 "purpose": "冻结命令/目标/超时，创建一次性审批工单",
                 "args_hint": {
                     "message_context": "<resolve 返回的 message_context 原样>",
-                    "routing_ticket": "<resolve 返回的 ticket>",
+                    "routing_ticket": "<resolve 返回的 ticket_ref 短引用，形如 ref:xxxxxxxx（推荐）；也可传 ticket 完整票据>",
                     "system_name": "<resolve 返回的 system_name>",
                     "environment": "prod（生产）或 test",
                     "targets": ["<目标服务器名>", "<...>"],

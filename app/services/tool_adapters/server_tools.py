@@ -566,6 +566,28 @@ def _env_prefix(env: dict | None = None) -> str:
     return " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items()) + " "
 
 
+_ALL_COMPOSE_SERVICES = "*"
+
+
+def _resolve_compose_service_name(cfg: dict, compose_service: str = "") -> str:
+    """解析 docker compose 的目标服务名（含服务名兜底）。
+
+    顺序：显式参数 → template_variables.compose_service → OPS 服务名兜底。
+    返回空串表示"作用于整个 compose 项目"，且只有显式写 `compose_service: "*"`
+    才会得到空串：2026-09-21 之前"配置里没写"同样得到空串，于是
+    `docker compose pull` / `up -d` 会静默作用于整个项目，把"更新某一个服务"
+    放大成"拉取并重建整套 compose"，失败面扩散到与本次变更无关的服务。
+    兜底名不是 compose 服务时 docker 会显式报 no such service（响亮失败优于静默放大）。
+    """
+    tv = cfg.get("template_variables") or {}
+    if compose_service:
+        return "" if compose_service == _ALL_COMPOSE_SERVICES else str(compose_service)
+    explicit = tv.get("compose_service")
+    if explicit:
+        return "" if explicit == _ALL_COMPOSE_SERVICES else str(explicit)
+    return str(cfg.get("name") or cfg.get("service") or tv.get("service_name") or "")
+
+
 def _resolve_service_control_command(
     cfg: dict,
     action: str,
@@ -585,6 +607,13 @@ def _resolve_service_control_command(
     3. PM2 服务：pm2 restart/stop/start/reload <pm2_name>
     4. process_keyword：pkill / 启动命令（不支持 update）
 
+    补充分支：`generic_backend_direct` 且 `update_script` 非空时，update 走
+    「cd <service_dir> && <update_script>」（与部署链路 scripted_service_update 同口径）。
+    这类服务同时带 compose_dir（docker 自检用），旧逻辑会误判成 compose 服务，
+    而 compose 服务名缺省为空串时 docker compose 作用于整个项目（2026-09-21 前）。
+    服务名解析见 `_resolve_compose_service_name`：参数 → tv → OPS 服务名兜底，
+    只有显式写 compose_service 为星号才表示整项目。
+
     `env`（dict[str,str]）渲染为整条命令的环境变量前缀（如 SYSTEM_TRACE=true），
     作用于该 shell 内所有的 docker compose 子命令；`compose_args`（list[str]）
     透传到 `up` / `restart` 子命令（如 --force-recreate）。两者都只影响命令
@@ -599,8 +628,8 @@ def _resolve_service_control_command(
     template = cfg.get("template") or ""
     compose_dir = tv.get("compose_dir") or tv.get("deploy_path") or tv.get("service_dir") or ""
 
-    # compose_service 优先从参数取，否则从 template_variables 取
-    svc_target = compose_service or tv.get("compose_service") or ""
+    # compose_service：参数 → template_variables → OPS 服务名兜底（见 _resolve_compose_service_name）
+    svc_target = _resolve_compose_service_name(cfg, compose_service)
     svc_arg = shlex.quote(svc_target) if svc_target else ""
 
     extra = (" " + " ".join(compose_args)) if compose_args else ""
@@ -611,6 +640,21 @@ def _resolve_service_control_command(
             update_script = tv.get("update_script") or "./www.sh"
             script_prefix = _env_prefix(env)
             return f"cd {shlex.quote(str(deploy_path))} && {script_prefix}{update_script}".strip()
+
+    # generic_backend_direct（量化后台 updatebin 发布）：update 用服务配置的脚本并
+    # cd 到 service_dir——与部署链路 scripted_service_update 同口径。必须放在下面的
+    # compose 分支之前：这些服务同样带 compose_dir（docker 自检用），否则会被当成
+    # Docker Compose 服务，跑无服务名的 `docker compose pull`（= 整个项目）。
+    if template == "generic_backend_direct":
+        update_script = str(tv.get("update_script") or "")
+        # 与部署链路同口径：配置里写了 update_script（脚本或 `pm2 restart x` 这类
+        # 完整命令）就执行它，不再回落到 docker compose。
+        if action == "update" and update_script:
+            script_dir = tv.get("service_dir") or tv.get("deploy_path") or ""
+            script = f"{_env_prefix(env)}{update_script}"
+            if script_dir:
+                return f"cd {shlex.quote(str(script_dir))} && {script}".strip()
+            return script.strip()
 
     if template in ("docker_compose", "crypto_docker_compose") or compose_dir:
         compose_file = tv.get("compose_file", "docker-compose.yml")
@@ -771,7 +815,8 @@ def _execute_service_control(server_key: str, system: str, service: str, action:
     template = cfg.get("template") or ""
     is_docker = template in ("docker_compose", "crypto_docker_compose") or bool(tv.get("compose_dir"))
     compose_file = tv.get("compose_file", "docker-compose.yml")
-    compose_svc = compose_service or tv.get("compose_service") or ""
+    # 与命令生成同口径：服务名兜底，保证自检范围与实际操作范围一致
+    compose_svc = _resolve_compose_service_name(cfg, compose_service)
 
     ssh, srv = _connect(server_key)
     try:
@@ -977,7 +1022,10 @@ def start_service(args, ctx, db):
             "service": {"type": "string", "description": "服务名称"},
             "compose_service": {
                 "type": "string",
-                "description": "Docker Compose 服务名（可选）。指定时只拉取并更新该服务，不指定则更新所有服务。",
+                "description": (
+                    "Docker Compose 服务名（可选）。指定时只拉取并更新该服务；未指定时用 OPS 服务名兜底；"
+                    "显式写 '*' 才表示作用于整个 compose 项目（不再默认全项目）。"
+                ),
             },
             "confirm_text": {"type": "string", "description": "确认短语: UPDATE <server>/<service>"},
         },

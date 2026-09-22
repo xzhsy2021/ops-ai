@@ -780,26 +780,40 @@ def test_execute_exec_remote_recheck_blocks_denied_command(monkeypatch):
     assert "护栏复核未通过" in str(exc.value)
 
 
-def test_execute_exec_remote_partial_failure_keeps_going(monkeypatch):
+def test_execute_exec_remote_partial_failure_keeps_going_and_fails_ticket(monkeypatch):
+    """设计稿 §4.4 / §7 用例 10：部分失败 → 明细全留 + 工单 FAILED。
+
+    原实现只返回明细不抛错，工单按 SUCCEEDED 收尾（假绿），验收矩阵 #10
+    因此从未被端到端覆盖。这里锁定两点：串行不中断（失败目标之后的机器仍执行
+    且明细保留），且异常必须携带 execution_result 供执行器置 FAILED。
+    """
+    from app.services.approval_executor import MultiTargetExecutionError
     from app.services.tool_adapters import server_tools
 
     ssh = _FakeSSH([(1, "", "boom"), (0, "fine", "")])
     monkeypatch.setattr(server_tools, "_connect", lambda name: (ssh, {"name": name}))
     executor = _executor(monkeypatch)
 
-    result = executor._execute_exec_remote(
-        SimpleNamespace(approved_by="admin"), _exec_payload(targets=("bad", "good"))
-    )
+    with pytest.raises(MultiTargetExecutionError) as exc:
+        executor._execute_exec_remote(
+            SimpleNamespace(approved_by="admin"), _exec_payload(targets=("bad", "good"))
+        )
 
-    assert result["success_count"] == 1
-    assert result["fail_count"] == 1
-    assert result["results"][0]["ok"] is False
-    assert result["results"][0]["stderr"] == "boom"
-    assert result["results"][1]["ok"] is True
-    assert "不自动重试" in result["message"]
+    detail = exc.value.execution_result
+    assert detail["action"] == "EXEC_REMOTE"
+    assert detail["success_count"] == 1
+    assert detail["fail_count"] == 1
+    assert detail["results"][0]["ok"] is False
+    assert detail["results"][0]["stderr"] == "boom"
+    assert detail["results"][1]["ok"] is True
+    assert "不自动重试" in detail["message"]
+    # 失败文案点名机器与退出码，不再是笼统的 "1/2 成功"
+    assert "bad" in detail["message"] and "命令退出码 1" in detail["message"]
 
 
 def test_execute_exec_remote_survives_connect_exception(monkeypatch):
+    """单机连接异常隔离：其余目标照跑，整批不完整仍置 FAILED 且明细完整。"""
+    from app.services.approval_executor import MultiTargetExecutionError
     from app.services.tool_adapters import server_tools
 
     def _connect(name):
@@ -810,13 +824,16 @@ def test_execute_exec_remote_survives_connect_exception(monkeypatch):
     monkeypatch.setattr(server_tools, "_connect", _connect)
     executor = _executor(monkeypatch)
 
-    result = executor._execute_exec_remote(
-        SimpleNamespace(approved_by="admin"), _exec_payload(targets=("bad", "good"))
-    )
+    with pytest.raises(MultiTargetExecutionError) as exc:
+        executor._execute_exec_remote(
+            SimpleNamespace(approved_by="admin"), _exec_payload(targets=("bad", "good"))
+        )
 
-    assert result["fail_count"] == 1
-    assert "ssh down" in result["results"][0]["error"]
-    assert result["success_count"] == 1
+    detail = exc.value.execution_result
+    assert detail["fail_count"] == 1
+    assert "ssh down" in detail["results"][0]["error"]
+    assert detail["success_count"] == 1
+    assert "ssh down" in detail["message"]
 
 
 def test_execute_exec_remote_masks_secrets(monkeypatch):
@@ -878,6 +895,29 @@ def test_dispatch_routes_exec_remote(monkeypatch):
     monkeypatch.setattr(executor, "_execute_exec_remote", _fake)
     assert executor._dispatch(approval) == {"action": "EXEC_REMOTE"}
     assert called["payload"]["action_parameters"]["command"] == "apt-get update"
+
+
+def test_exec_remote_dispatch_raises_structured_result_on_partial_failure(monkeypatch):
+    """_dispatch 层同口径：部分失败必须抛错，否则工单按 SUCCEEDED 假绿。"""
+    from app.services.approval_executor import MultiTargetExecutionError
+    from app.services.tool_adapters import server_tools
+
+    ssh = _FakeSSH([(1, "", "boom"), (0, "fine", "")])
+    monkeypatch.setattr(server_tools, "_connect", lambda name: (ssh, {"name": name}))
+    executor = _executor(monkeypatch)
+    approval = SimpleNamespace(
+        action_type="EXEC_REMOTE",
+        approved_by="admin",
+        request_payload=_exec_payload(targets=("bad", "good")),
+    )
+
+    with pytest.raises(MultiTargetExecutionError) as exc:
+        executor._dispatch(approval)
+
+    detail = exc.value.execution_result
+    assert detail["success_count"] == 1 and detail["fail_count"] == 1
+    assert detail["results"][1]["stdout"] == "fine"
+    assert "bad" in detail["message"]
 
 
 # ──────────────────────────────────────────────────────────────

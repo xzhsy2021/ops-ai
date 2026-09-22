@@ -544,14 +544,12 @@ def test_routing_ticket_binds_full_message_context(db):
         expected_message_context=context,
         expected_system_name="crypto-trader",
         expected_service_name="api",
-        expected_revision=compute_routing_revision(_routing_systems()),
     )
     assert not verify_ticket(
         ticket.ticket,
         expected_message_context=other,
         expected_system_name="crypto-trader",
         expected_service_name="api",
-        expected_revision=compute_routing_revision(_routing_systems()),
     )
 
 

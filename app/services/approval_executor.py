@@ -30,12 +30,70 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-class FileUploadExecutionError(RuntimeError):
+def first_line(text: Any, limit: int = 300) -> str:
+    """取首个非空行并按 limit 截断。
+
+    诊断信息回传纪律：远端 stdout/stderr 可能上千行，进审计链/房间消息的
+    必须压成一行，否则刷屏；压成一行也保证「哪台机器 + 哪条错误」不被后续
+    行淹没。
+    """
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if line:
+            return line[:limit]
+    return ""
+
+
+def describe_target_failure(result: Any) -> str:
+    """把单机执行结果压成一行可定位的失败原因：server: 原因。
+
+    历史缺陷（2026-09-20 计划 3161a25d step-3 / 873cbe85 step-1）：多目标服务
+    控制的成功路径返回 dict 只带 exit_code/stdout/stderr 而没有 error 字段
+    （远端命令非零退出时即如此），调用方只读 error → 兜底成 "unknown error"，
+    于是「1/2 成功 ([unknown error])」既看不出是哪台机器，也看不出哪条命令、
+    什么报错。这里统一补齐：优先 error，否则用 exit_code + stderr/stdout 首行。
+    """
+    if not isinstance(result, dict):
+        return f"?: {result}"
+    server = str(result.get("server") or result.get("target") or "?")
+    reason = str(result.get("error") or "").strip()
+    if not reason:
+        code = result.get("exit_code")
+        tail = first_line(result.get("stderr")) or first_line(result.get("stdout"))
+        if code is None:
+            reason = "无错误详情（结果未携带 error/exit_code）"
+        else:
+            reason = f"命令退出码 {code}"
+            if tail:
+                reason += f"：{tail}"
+    return f"{server}: {reason}"
+
+
+def describe_target_failures(results: Any) -> str:
+    """失败目标的逐机原因串（分号分隔），可直接拼进错误消息/审计链。"""
+    items = [r for r in (results or []) if not (isinstance(r, dict) and r.get("ok"))]
+    return "；".join(describe_target_failure(r) for r in items)
+
+
+class MultiTargetExecutionError(RuntimeError):
+    """多目标步骤未全部成功。
+
+    execution_result 携带完整逐目标明细（server/exit_code/stdout/stderr/error）。
+    PlanExecutor 捕获后把它写回 step.result——否则失败步骤的 result 为 NULL，
+    审计链只剩 error_message 里的一句汇总文案，无法复盘到底哪台机器、哪条命令
+    失败（2026-09-20 exchange 测试环境更新事件）。
+    """
+
+    def __init__(self, execution_result: dict[str, Any], default_message: str = "多目标步骤未全部成功"):
+        self.execution_result = execution_result
+        super().__init__(execution_result.get("message") or default_message)
+
+
+class FileUploadExecutionError(MultiTargetExecutionError):
     """Raised when one or more targets in a file upload batch fail."""
 
     def __init__(self, execution_result: dict[str, Any]):
-        self.execution_result = execution_result
-        super().__init__(execution_result.get("message") or "File upload batch failed")
+        super().__init__(execution_result, "File upload batch failed")
 
 
 class ApprovalExecutor:
@@ -106,6 +164,10 @@ class ApprovalExecutor:
             approval.executed_at = _utcnow()
             job.status = "failed"
             job.error_message = error_msg
+            # 失败也必须留证据：审计链的任务节点读 result_json，此前失败工单
+            # result_json 为 NULL —— 逐机明细只落在 approval.execution_result，
+            # 链路回放里只剩一句 error_message（与计划链路 step.result 同口径）。
+            job.result_json = approval.execution_result
             job.finished_at = _utcnow()
 
         self.db.commit()
@@ -241,7 +303,9 @@ class ApprovalExecutor:
         success_count = sum(1 for r in results if r.get("ok"))
         fail_count = len(results) - success_count
 
-        return {
+        # 失败目标逐机点名（不吞信息）：回执/工单里直接能看到哪台、哪条命令报错，
+        # 不再只有 "N/M 成功, K 失败" 这种无法定位的汇总。
+        detail = {
             "action": "SERVICE_CONTROL",
             "control_action": control_action,
             "system": system_name,
@@ -252,6 +316,17 @@ class ApprovalExecutor:
             "fail_count": fail_count,
             "message": f"服务控制完成: {success_count}/{len(targets)} 成功, {fail_count} 失败",
         }
+        if fail_count:
+            # 与 FILE_UPLOAD / 计划链路同口径：只要有一台没成功，工单必须 FAILED。
+            # 否则「执行器跑完了」被记成成功（假绿）——房间里只看到一句"完成"，
+            # 逐机 stdout/stderr 反而因为没有异常而进不了失败分支。明细随异常
+            # 回写 approval.execution_result，失败原因点名机器与报错首行。
+            detail["message"] = (
+                f"服务控制未全部成功: {success_count}/{len(targets)} 成功, {fail_count} 失败"
+                f"；失败目标 {describe_target_failures(results)}"
+            )
+            raise MultiTargetExecutionError(detail)
+        return detail
 
     # ── Ad-hoc 远程命令执行（EXEC_REMOTE）──
 
@@ -265,7 +340,8 @@ class ApprovalExecutor:
 
         1. 重跑 prepare 时的同一套命令护栏（denylist + 白名单模板）；
         2. 比对命令 SHA256，防止审批载荷被篡改（防 TOCTOU）；
-        3. 串行执行、不自动重试，部分失败保留逐目标明细；
+        3. 串行执行、不自动重试；任一台未成功即抛 MultiTargetExecutionError
+           （明细随 execution_result 回写，工单置 FAILED —— 设计 §4.4 / §7 用例 10）；
         4. 输出经 ``mask_sensitive`` 脱敏并截断后才落库/回执。
         """
         import hashlib
@@ -345,7 +421,7 @@ class ApprovalExecutor:
 
         success_count = sum(1 for item in results if item.get("ok"))
         fail_count = len(results) - success_count
-        return {
+        detail = {
             "action": "EXEC_REMOTE",
             "command": command,
             "command_sha256": actual_sha256,
@@ -363,6 +439,17 @@ class ApprovalExecutor:
                 "（不自动重试：如需重跑请重新提交审批）"
             ),
         }
+        if fail_count:
+            # 设计稿 §4.4「部分失败 → 保留全部逐目标明细，工单置 FAILED」与 §7 用例 10
+            # （4 台中 1 台不可达 → 工单 FAILED）此前未落地/未被端到端覆盖：原实现只
+            # 返回明细不抛错，工单按 SUCCEEDED 收尾，房间里看到的是"完成"。
+            detail["message"] = (
+                f"远程命令执行未全部成功: {success_count}/{len(targets)} 成功, {fail_count} 失败"
+                f"；失败目标 {describe_target_failures(results)}"
+                "（不自动重试：如需重跑请重新提交审批）"
+            )
+            raise MultiTargetExecutionError(detail)
+        return detail
 
     def _execute_file_upload(self, approval: AiActionApproval, payload: dict) -> dict[str, Any]:
         """Execute the frozen package upload request with OPS internal permissions."""
@@ -460,17 +547,24 @@ class ApprovalExecutor:
                 except Exception:
                     post_health = {"note": "post-check skipped"}
 
-            return {
+            entry = {
                 "server": server_name,
                 "ok": code == 0,
                 "action": action,
                 "command": full_cmd,
                 "exit_code": code,
-                "stdout": out[:500],
-                "stderr": err[:500],
+                # 2000（原 500）：500 字符常把远端的关键报错行截掉，排查时缺证据。
+                "stdout": out[:2000],
+                "stderr": err[:2000],
                 "pre_health": pre_health,
                 "post_health": post_health,
             }
+            if code != 0:
+                # 非零退出码此前不带 error 字段 → 批次汇总只剩 "unknown error"，
+                # 审计链既看不出哪台机器也看不出哪条命令。补齐结构化原因。
+                tail = first_line(err) or first_line(out)
+                entry["error"] = f"命令退出码 {code}" + (f"：{tail}" if tail else "")
+            return entry
         finally:
             ssh.close()
 

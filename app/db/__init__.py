@@ -49,6 +49,7 @@ from .models import (
     InspectionIssue,
     InspectionRule,
     InspectionBaseline,
+    RoutingTicketRef,
 )
 from .repository import (
     UserRepository,

@@ -26,7 +26,7 @@ ENV TZ=Asia/Shanghai
 
 # 健康检查：MCP 网关进程活着即可（不做深度依赖检查，避免误杀）
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-    CMD curl -s -o /dev/null http://127.0.0.1:8000/healthz | grep -q "ok" || exit 1
+    CMD curl -fsS http://127.0.0.1:8000/healthz | grep -q '"status":"ok"' || exit 1
 
 EXPOSE 8000
 

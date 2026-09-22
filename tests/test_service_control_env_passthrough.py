@@ -168,3 +168,106 @@ def test_service_control_handler_forwards_env_and_compose_args():
         assert kwargs["compose_service"] == "system"
         assert kwargs["env"] == {"SYSTEM_TRACE": "true"}
         assert kwargs["compose_args"] == ["--force-recreate"]
+
+
+# ── 2026-09-21 命令生成口径：compose 服务名兜底 + 后端 update_script 分流 ──
+
+def _backend_direct_cfg(**tv_overrides):
+    """exchange 的真实配置形态：generic_backend_direct + updatebin + compose_dir。"""
+    tv = {
+        "service_dir": "/data/bin/crypto-trader/exchange",
+        "service_name": "exchange",
+        "update_script": "./updatebin.sh",
+        "pm2_name": "exchange",
+        "compose_dir": "/data/crypto-trader",
+        "compose_file": "docker-compose.yml",
+    }
+    tv.update(tv_overrides)
+    return {"name": "exchange", "template": "generic_backend_direct", "template_variables": tv}
+
+
+def test_backend_direct_update_runs_script_not_whole_compose_project():
+    """update 走服务配置的脚本：不再生成「无服务名 = 整个 compose 项目」的命令。"""
+    cmd = _resolve_service_control_command(_backend_direct_cfg(), "update")
+    assert cmd == "cd /data/bin/crypto-trader/exchange && ./updatebin.sh"
+    assert "docker compose" not in cmd
+
+
+def test_backend_direct_update_env_prefix_applies_to_script():
+    cmd = _resolve_service_control_command(
+        _backend_direct_cfg(), "update", env={"SYSTEM_TRACE": "true"}
+    )
+    assert cmd == "cd /data/bin/crypto-trader/exchange && SYSTEM_TRACE=true ./updatebin.sh"
+
+
+def test_backend_direct_update_honours_pm2_update_script():
+    """update_script 是 pm2 命令而非脚本文件时同样执行它（与部署链路同口径）。"""
+    cfg = {
+        "name": "buoy-module",
+        "template": "generic_backend_direct",
+        "template_variables": {"service_dir": "/data/bin/buoy/module", "update_script": "pm2 restart module"},
+    }
+    assert _resolve_service_control_command(cfg, "update") == "cd /data/bin/buoy/module && pm2 restart module"
+
+
+def test_backend_direct_without_service_dir_runs_bare_script():
+    cfg = {
+        "name": "x",
+        "template": "generic_backend_direct",
+        "template_variables": {"update_script": "./updatebin.sh"},
+    }
+    assert _resolve_service_control_command(cfg, "update") == "./updatebin.sh"
+
+
+def test_backend_direct_restart_stays_compose_but_scoped_to_service():
+    """残余口径（本轮未改）：restart/stop 仍走 compose，但已按服务名收敛。"""
+    cfg = _backend_direct_cfg()
+    assert _resolve_service_control_command(cfg, "restart") == (
+        "docker compose -f docker-compose.yml restart exchange"
+    )
+    assert _resolve_service_control_command(cfg, "stop") == (
+        "docker compose -f docker-compose.yml stop exchange"
+    )
+
+
+def test_compose_service_falls_back_to_ops_service_name():
+    """未配置 compose_service 时用 OPS 服务名兜底，不再静默作用于整个项目。"""
+    cfg = {
+        "name": "system",
+        "template": "docker_compose",
+        "template_variables": {"compose_dir": "/data/crypto-trader", "compose_file": "docker-compose.yml"},
+    }
+    assert _resolve_service_control_command(cfg, "update") == (
+        "docker compose -f docker-compose.yml pull system && "
+        "docker compose -f docker-compose.yml up -d --no-deps system"
+    )
+
+
+def test_compose_service_star_opts_into_whole_project():
+    """显式 compose_service="*" 才作用于整个 compose 项目（crypto-docker-compose 形态）。"""
+    cfg = {
+        "name": "crypto-docker-compose",
+        "template": "docker_compose",
+        "template_variables": {"compose_dir": "/data/crypto-trader", "compose_service": "*"},
+    }
+    assert _resolve_service_control_command(cfg, "update") == (
+        "docker compose -f docker-compose.yml pull && "
+        "docker compose -f docker-compose.yml up -d --no-deps"
+    )
+
+
+def test_compose_service_sources_beat_service_name_fallback():
+    cfg = {
+        "name": "system",
+        "template": "docker_compose",
+        "template_variables": {"compose_dir": "/x", "compose_file": "docker-compose.yml"},
+    }
+    assert "pull other-svc" in _resolve_service_control_command(cfg, "update", compose_service="other-svc")
+
+    cfg_tv = {
+        "name": "puller",
+        "template": "docker_compose",
+        "template_variables": {"compose_dir": "/x", "compose_service": "puller-query"},
+    }
+    assert "restart puller-query" in _resolve_service_control_command(cfg_tv, "restart")
+

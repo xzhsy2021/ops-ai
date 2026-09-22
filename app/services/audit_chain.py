@@ -572,6 +572,9 @@ def build_operation_chain(
             "action_type": step.action_type,
             "status": step.status,
             "error_message": step.error_message,
+            # 逐机明细（command/exit_code/stdout/stderr）：多目标步骤失败时
+            # result 不再为 NULL，链路导出/复制 JSON 能直接定位哪台机器、哪条命令报错
+            "result": step.result,
             "attempt_count": step.attempt_count,
             "started_at": _iso(step.started_at),
             "finished_at": _iso(step.finished_at),
@@ -662,6 +665,7 @@ def build_operation_chain(
                             "step_key": s.step_key, "step_order": s.step_order,
                             "action_type": s.action_type, "status": s.status,
                             "error_message": s.error_message,
+                            "result": s.result,
                             "started_at": _iso(s.started_at), "finished_at": _iso(s.finished_at),
                         }
                         for s in (x.steps or [])

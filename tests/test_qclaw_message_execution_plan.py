@@ -187,7 +187,6 @@ class TestMessageExecutionPlanFlow:
             expected_message_context=message_context,
             expected_system_name=decision.system_name,
             expected_service_name=decision.service_name,
-            expected_revision=decision.routing_config_revision,
         )
 
         # Step 2: prepare_plan 创建一次审批（一个计划 + 一个短码）

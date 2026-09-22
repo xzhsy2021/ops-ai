@@ -7,9 +7,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict
 from fastapi import HTTPException
+
+logger = logging.getLogger(__name__)
 
 from app.services.tool_registry import registry
 from app.services.message_context import MessageContext, is_unbound_content_sha256, is_valid_content_sha256, message_context_schema, normalize_message_context
@@ -20,6 +24,7 @@ from app.services.qclaw_routing import (
     verify_ticket,
     compute_routing_revision,
     _decode_ticket_payload,
+    inspect_ticket,
     _extract_routing,
     _extract_approvers,
     _extract_rooms,
@@ -28,7 +33,7 @@ from app.services.qclaw_routing import (
 )
 from app.services.action_approval import ActionApprovalService
 from app.services.approval_phrase import PROD_CONFIRM_CLAUSE, build_approval_phrase
-from app.db.models import ExecutionPlan
+from app.db.models import ExecutionPlan, RoutingTicketRef
 from app.services.execution_plan import ExecutionPlanService, step_approval_details
 from app.services.package_intake import intake_package, list_staging_packages
 from app.config.systems import get_all_systems
@@ -219,7 +224,7 @@ def _reconcile_legacy_matrix_fields(args: dict, context: MessageContext) -> Mess
 @registry.register(
     name="ops.routing.resolve_message_target",
     title="解析 QClaw 消息路由目标",
-    description="将 QClaw 渠道消息确定性路由到 OPS 系统/服务，并签发绑定完整消息上下文的路由票据。未显式传 content_sha256 时自动按消息原文（UTF-8）计算，调用方无需本地预计算。",
+    description="将 QClaw 渠道消息确定性路由到 OPS 系统/服务，并签发绑定完整消息上下文的路由票据（同时返回 ticket_ref 短引用）。未显式传 content_sha256 时自动按消息原文（UTF-8）计算，调用方无需本地预计算。prepare_* 的 routing_ticket 建议直接传 ticket_ref：完整票据 800+ 字符，逐字节复述偶发抄写失真会让验签失败。",
     scopes=["ops:read"],
     risk="low",
     category="routing",
@@ -354,6 +359,7 @@ def routing_resolve_message_target(args, ctx, db):
             "approvers": [],
             "ticket": None,
             "ticket_digest": None,
+            "ticket_ref": None,
             "routing_config_revision": decision.routing_config_revision,
         }
 
@@ -364,6 +370,15 @@ def routing_resolve_message_target(args, ctx, db):
         service_name=decision.service_name,
         routing_config_revision=decision.routing_config_revision,
     )
+    # 登记短引用：agent 要在 resolve → prepare 之间搬运票据，而 800+ 字符的不透明串
+    # 逐字节复述偶发抄写失真（见 app/db/models.RoutingTicketRef）。登记失败不阻断签发，
+    # 退化成"照抄完整票据"的老路径。
+    ticket_ref = None
+    if db is not None:
+        try:
+            ticket_ref = _issue_ticket_ref(db, ticket.ticket, ticket.expires_at)
+        except Exception as exc:  # pragma: no cover - 仅 DB 异常时触发
+            logger.warning("routing ticket ref registration failed: %s", exc)
 
     # 房间作用域提前显式化：prepare_plan/prepare_exec 会按 message_routing.rooms
     # 硬校验并 403。若此处不点明「当前会话不在授权房间内」，调用方会先拿到票据、
@@ -374,13 +389,24 @@ def routing_resolve_message_target(args, ctx, db):
         "channel_account_id": message_context.channel_account_id,
         "conversation_id": message_context.conversation_id,
     } in allowed_rooms
-    next_step = (
-        "票据已签发（15 分钟内有效）。请在同一轮内立即调用 "
-        "ops.approval.prepare_plan：message_context 原样回传本结果的 "
-        "message_context（勿改任何字段）、routing_ticket=本结果 ticket、"
-        "system_name=本结果 system_name、environment、steps、policy。"
-        "不要在两步之间停下回复用户。"
-    )
+    if ticket_ref:
+        next_step = (
+            "票据已签发（15 分钟内有效）。请在同一轮内立即调用 "
+            "ops.approval.prepare_plan：message_context 原样回传本结果的 "
+            f"message_context（勿改任何字段）、routing_ticket={ticket_ref} "
+            "（**就照抄这一串短引用**，OPS 会查表还原票据，校验与完整票据完全一致；"
+            "不要再去抄 800 字符的完整 ticket——逐字节复述长串偶发抄错会直接验签失败）、"
+            "system_name=本结果 system_name、environment、steps、policy。"
+            "不要在两步之间停下回复用户。"
+        )
+    else:
+        next_step = (
+            "票据已签发（15 分钟内有效）。请在同一轮内立即调用 "
+            "ops.approval.prepare_plan：message_context 原样回传本结果的 "
+            "message_context（勿改任何字段）、routing_ticket=本结果 ticket、"
+            "system_name=本结果 system_name、environment、steps、policy。"
+            "不要在两步之间停下回复用户。"
+        )
     if decision.service_name:
         next_step += (
             f" 本票据绑定 service_name={decision.service_name!r}：prepare_* 要么原样传该值，"
@@ -419,6 +445,7 @@ def routing_resolve_message_target(args, ctx, db):
         "room_scope_ok": room_scope_ok,
         "ticket": ticket.ticket,
         "ticket_digest": ticket.digest,
+        "ticket_ref": ticket_ref,
         "routing_config_revision": decision.routing_config_revision,
         "next_step": next_step,
     }
@@ -434,7 +461,16 @@ def _common_prepare_schema() -> dict:
         "type": "object",
         "properties": {
             "message_context": message_context_schema(),
-            "routing_ticket": {"type": "string", "description": "完整签名路由票据"},
+            "routing_ticket": {
+                "type": "string",
+                "description": (
+                    "签名路由票据，或它的短引用（推荐）。短引用形如 "
+                    "ref:xxxxxxxxxxxxxxxxxxxxxx（约 26 字符），即 resolve 结果里的 ticket_ref；"
+                    "OPS 查表还原票据后做**完全相同**的校验（签名/过期/消息上下文/系统/服务）。"
+                    "优先用短引用：完整票据 800+ 字符，逐字节复述偶发抄写失真"
+                    "（2026-09-16 实测 5 次里 4 次把 1 个字符抄错）会让验签失败。"
+                ),
+            },
             "room_id": {"type": "string", "description": "已弃用兼容字段：Matrix 房间 ID。优先用 message_context；同传时取值必须一致"},
             "request_event_id": {"type": "string", "description": "已弃用兼容字段：Matrix 请求事件 ID。优先用 message_context；同传时取值必须一致"},
             "event_id": {"type": "string", "description": "已弃用兼容字段：Matrix 事件 ID。优先用 message_context；同传时取值必须一致"},
@@ -686,8 +722,8 @@ def _execution_reply_template(plan) -> str:
                 result_text = str(raw)
         except Exception:
             result_text = ""
-        if s.error_message:
-            result_text = s.error_message
+        # error_message 优先于 result 摘要：失败步骤必须展示失败原因（多目标失败时
+        # 该文案已点名是哪台机器、哪条命令报错，见 plan_executor 失败传播）
         if s.error_message:
             result_text = s.error_message
         if result_text:
@@ -736,9 +772,31 @@ def _ticket_failure_reason(
     AI 客户端）无法判断该改哪个字段，只能反复重试。这里解码票据后逐字段比对，
     明确指出是哪个字段不一致、分别是什么值。
     """
-    payload = _decode_ticket_payload(routing_ticket)
+    payload, failure = inspect_ticket(routing_ticket)
     if not isinstance(payload, dict):
-        return "票据无法解析：可能被截断/改写，或不是 OPS 签发的票据"
+        # 分诊：签名不符最常见的原因是「抄写失真」——票据是 800+ 字符的不透明
+        # base64，调用方逐字节复述时偶发改写（2026-09-16 实测 5 次里 4 次在固定
+        # 偏移把 1 个字符抄错）。笼统的"无法解析"会让调用方反复重抄同一串长票据，
+        # 所以这里必须给出可自愈的动作：改用 resolve 返回的短引用。
+        if failure == "signature":
+            return (
+                "票据签名校验未通过：内容与 OPS 签发的不一致。最常见原因是搬运 "
+                "800+ 字符的完整票据时被抄错 1 个字符（实测在固定偏移把 `d` 写成 `:`）；"
+                "也可能是签名密钥轮换后的旧票据。**不要逐字节重抄长票据**——"
+                "改用 ref 短引用：重新调用 ops.routing.resolve_message_target，"
+                "把返回的 ticket_ref（形如 ref:xxxxxxxx，约 26 字符）原样传给 routing_ticket"
+            )
+        if failure == "format":
+            return (
+                "票据格式非法（应为「payload.签名」两段）：可能被截断、被 Markdown 改写，"
+                "或根本不是票据。请改用 resolve 返回的 ticket_ref 短引用（见上）"
+            )
+        if failure == "decode":
+            return (
+                "票据 payload 无法解码（base64/JSON 损坏）：请改用 resolve 返回的 "
+                "ticket_ref 短引用，或重新调用 ops.routing.resolve_message_target 取新票据"
+            )
+        return "票据为空：请传 resolve 返回的 ticket_ref 短引用或完整 ticket"
 
     problems: list[str] = []
 
@@ -788,8 +846,78 @@ def _routing_systems() -> list[dict]:
     ]
 
 
-def _validated_prepare_ticket(args, ctx):
-    """Validate a prepare request before any approval or plan is created."""
+# ──────────────────────────────────────────────────────────────
+# 票据短引用：ref:<token> → 已签名票据（服务端查表）
+# ──────────────────────────────────────────────────────────────
+# 动机见 app/db/models.RoutingTicketRef：调用方必须原样搬运 800+ 字符的不透明
+# base64，逐字节复述偶发失真（2026-09-16 实测 4/5 次抄错 1 个字符）。短引用只是
+# 查表键，取回票据后仍走完全相同的 verify_ticket 硬校验，不放松任何安全边界。
+TICKET_REF_PREFIX = "ref:"
+
+
+def _naive_utc(value: datetime | None) -> datetime | None:
+    """把可能带时区的时间转成模型里统一的「朴素 UTC」。"""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _purge_expired_ticket_refs(db) -> None:
+    """清理过期引用（票据有效性由 verify_ticket 按票据自身判定，这里只防表膨胀）。"""
+    if db is None:
+        return
+    try:
+        db.query(RoutingTicketRef).filter(
+            RoutingTicketRef.expires_at < _naive_utc(datetime.now(timezone.utc))
+        ).delete(synchronize_session=False)
+    except Exception:  # pragma: no cover - 清理失败不影响主流程
+        db.rollback()
+
+
+def _issue_ticket_ref(db, ticket: str, expires_at: datetime | None) -> str:
+    """为刚签发的票据登记短引用，返回形如 ref:<token> 的字符串。"""
+    token = secrets.token_urlsafe(16)  # 22 字符 / 128 bit 随机，不可枚举
+    _purge_expired_ticket_refs(db)
+    now = _naive_utc(datetime.now(timezone.utc))
+    db.add(
+        RoutingTicketRef(
+            ref=token,
+            ticket=ticket,
+            expires_at=_naive_utc(expires_at) or now,
+            created_at=now,
+        )
+    )
+    db.commit()
+    return f"{TICKET_REF_PREFIX}{token}"
+
+
+def _lookup_ticket_ref(db, value: str) -> str | None:
+    """把 ref:<token> 还原成已签发票据；未知/过期返回 None。
+
+    即使这里漏判过期，取回票据后 verify_ticket 仍会按票据自身 expires_at 判过期，
+    安全判定不依赖这张表。
+    """
+    token = value[len(TICKET_REF_PREFIX):].strip()
+    if not token:
+        return None
+    row = db.query(RoutingTicketRef).filter(RoutingTicketRef.ref == token).first()
+    if row is None:
+        return None
+    if row.expires_at is not None and row.expires_at < _naive_utc(datetime.now(timezone.utc)):
+        db.delete(row)
+        db.commit()
+        return None
+    return row.ticket
+
+
+def _validated_prepare_ticket(args, ctx, db=None):
+    """Validate a prepare request before any approval or plan is created.
+
+    routing_ticket 既可以是完整签名票据，也可以是 resolve 返回的短引用
+    （ref:<token>）：后者由 OPS 查表还原票据，之后走**完全相同**的校验路径。
+    """
     if "routing_config_revision" in args or "routing_ticket_digest" in args:
         raise HTTPException(
             status_code=400,
@@ -818,8 +946,31 @@ def _validated_prepare_ticket(args, ctx):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     routing_ticket = str(args.get("routing_ticket") or "").strip()
+    if routing_ticket.startswith(TICKET_REF_PREFIX):
+        if db is None:
+            raise HTTPException(
+                status_code=503,
+                detail="routing_ticket 短引用需要数据库会话支持，请改传完整票据",
+            )
+        resolved_ticket = _lookup_ticket_ref(db, routing_ticket)
+        if not resolved_ticket:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "routing_ticket 短引用无效或已过期（ref 与票据同为 15 分钟有效）："
+                    "请重新调用 ops.routing.resolve_message_target 拿到新的 ticket_ref 后"
+                    "立刻 prepare，不要复用旧的 ref"
+                ),
+            )
+        routing_ticket = resolved_ticket
     if not routing_ticket:
-        raise HTTPException(status_code=400, detail="routing_ticket is required")
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "routing_ticket is required（可直接传 resolve 返回的 ticket_ref 短引用，"
+                "形如 ref:xxxxxxxx）"
+            ),
+        )
 
     # 缺 content_sha256（或占位值）时从签名票据 payload 反填：摘要来自服务端
     # 签发的票据（比信任调用方传值更安全），票据校验随后仍按完整上下文硬比对。
@@ -1143,7 +1294,7 @@ def _freeze_file_upload_plan_steps(steps: list[dict], db) -> list[dict]:
 )
 def approval_prepare_service_control(args, ctx, db):
     message_context, routing_revision, ticket_digest = _validated_prepare_ticket(
-        args, ctx
+        args, ctx, db
     )
     control_action = args["control_action"]
     action_label = {"restart": "重启", "stop": "停止", "start": "启动", "update": "更新"}.get(control_action, control_action)
@@ -1299,7 +1450,7 @@ def approval_prepare_exec(args, ctx, db):
     # 延迟导入：避免 tool_policy ↔ tool_adapters 的模块级循环依赖
     from app.services.tool_policy import get_capability_settings
 
-    message_context, routing_revision, ticket_digest = _validated_prepare_ticket(args, ctx)
+    message_context, routing_revision, ticket_digest = _validated_prepare_ticket(args, ctx, db)
 
     settings = get_capability_settings(db)
     guard = policy_from_settings(settings)
@@ -1511,7 +1662,7 @@ def approval_prepare_exec(args, ctx, db):
 )
 def approval_prepare_file_upload(args, ctx, db):
     message_context, routing_revision, ticket_digest = _validated_prepare_ticket(
-        args, ctx
+        args, ctx, db
     )
 
     targets = [str(item or "").strip() for item in (args.get("targets") or [])]
@@ -1842,7 +1993,7 @@ def approval_prepare_plan(args, ctx, db):
     from app.services.temporary_approval import TemporaryApprovalService
 
     message_context, routing_revision, ticket_digest = _validated_prepare_ticket(
-        args, ctx
+        args, ctx, db
     )
     approvers = _lookup_approvers(
         ctx,

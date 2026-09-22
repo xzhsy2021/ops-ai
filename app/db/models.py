@@ -1387,3 +1387,29 @@ class AgentLesson(Base):
     superseded_note = Column(Text, nullable=True)   # 失效说明（修复 commit/原因）
     created_at = Column(DateTime, default=_utcnow, index=True)
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class RoutingTicketRef(Base):
+    """路由票据的短引用：ref → 已签名票据（服务端查表用）。
+
+    存在理由：调用方（LLM agent）必须在 resolve_message_target 与 prepare_* 之间
+    原样搬运票据，而票据是 800+ 字符的不透明 base64，模型逐字节复述时会偶发抄写
+    失真——2026-09-16 实测发版房 5 次调用中 4 次在固定偏移把 1 个字符抄错（把
+    routing_config_revision 里的 `d` 写成 `:`），HMAC 验签失败，执行计划根本
+    建不出来（用户侧表现为「审批执行报错的计划」，实际是 403 建单被拒）。
+
+    安全边界不变：ref 只是查表键，取回票据后仍走与直接传票据**完全相同**的
+    verify_ticket（签名 / 过期 / 消息上下文 / 系统 / 服务逐项硬校验），校验逻辑
+    一行都没有放宽。ref 与票据同源同寿命（resolve 响应里一起返回、15 分钟同过期），
+    权限等同：拿到 ref 的人本来就能拿到票据。
+
+    过期的行由签发时顺手清理（见 approval_tools._issue_ticket_ref）。
+    """
+
+    __tablename__ = "routing_ticket_refs"
+
+    ref = Column(String(64), primary_key=True)
+    ticket = Column(Text, nullable=False)
+    # 与票据同源的过期时间（朴素 UTC，仅用于清理；有效性判定以票据自身为准）
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, default=_utcnow, index=True)

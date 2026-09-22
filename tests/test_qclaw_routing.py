@@ -12,6 +12,7 @@ from app.services.qclaw_routing import (
     verify_ticket,
     normalize_text,
     compute_routing_revision,
+    _decode_ticket_payload,
 )
 
 
@@ -176,7 +177,6 @@ def test_ticket_is_bound_to_complete_message_context(channel):
         expected_message_context=context,
         expected_system_name="crypto-trader",
         expected_service_name=None,
-        expected_revision=revision,
     )
     assert ok is True
 
@@ -220,7 +220,6 @@ def test_ticket_rejects_cross_context_tampering(field, value):
         expected_message_context=other,
         expected_system_name="crypto-trader",
         expected_service_name=None,
-        expected_revision=revision,
     )
     assert ok is False
 
@@ -242,7 +241,6 @@ def test_ticket_rejects_tampered_signature():
         expected_message_context=_message_context(),
         expected_system_name="crypto-trader",
         expected_service_name=None,
-        expected_revision=revision,
     )
     assert ok is False
 
@@ -261,9 +259,16 @@ def test_ticket_rejects_tampered_signature():
         ),
     ],
 )
-def test_system_routing_change_invalidates_ticket(
+def test_system_routing_change_does_not_invalidate_ticket(
     field, replacement
 ):
+    """路由配置变更不作废在途票据（revision 不参与校验）。
+
+    历史行为：严格模式下 revision 变化即验签失败。但 revision 是全局快照，任何
+    系统的路由字段改动都会把它改掉，硬比对会让在途票据整体失效；prepare 端已用
+    当前配置重新校验房间作用域与审批人，因此票据只绑定消息上下文与目标系统/服务，
+    2026-09-16 起 payload 也不再写入 routing_config_revision。
+    """
     systems = [{
         "name": "crypto-trader",
         "message_routing": {
@@ -296,20 +301,25 @@ def test_system_routing_change_invalidates_ticket(
     changed_revision = compute_routing_revision(changed)
 
     assert changed_revision != revision
-    assert not verify_ticket(
+
+    # 配置变了，票据依然有效（绑定字段未变）
+    assert verify_ticket(
         ticket.ticket,
         expected_message_context=context,
         expected_system_name=decision.system_name,
         expected_service_name=decision.service_name,
-        expected_revision=changed_revision,
     )
+    # 且 payload 不再承载全局 revision 快照
+    payload = _decode_ticket_payload(ticket.ticket)
+    assert isinstance(payload, dict)
+    assert "routing_config_revision" not in payload
 
 
 def test_verify_ticket_skips_revision_binding_by_default():
-    """解耦：verify_ticket 默认不再绑定全局路由配置快照。
+    """解耦：verify_ticket 不绑定全局路由配置快照。
 
-    配置变更（revision 变化）后票据仍可验证通过；仅当显式传入 expected_revision
-    时才保留严格比对。prepare 端授权已改用当前配置重新校验房间作用域与审批人。
+    配置变更（revision 变化）后票据仍可验证通过：票据只绑定消息上下文与目标
+    系统/服务。prepare 端授权已改用当前配置重新校验房间作用域与审批人。
     """
     from copy import deepcopy
 
@@ -337,20 +347,12 @@ def test_verify_ticket_skips_revision_binding_by_default():
     changed_revision = compute_routing_revision(changed)
     assert changed_revision != revision
 
-    # 默认模式：跳过 revision，旧票仍有效
+    # revision 不参与校验：配置变更后旧票仍然有效
     assert verify_ticket(
         ticket.ticket,
         expected_message_context=context,
         expected_system_name="crypto-trader",
         expected_service_name=None,
-    )
-    # 显式要求旧 revision 的严格模式：此时才拒绝
-    assert not verify_ticket(
-        ticket.ticket,
-        expected_message_context=context,
-        expected_system_name="crypto-trader",
-        expected_service_name=None,
-        expected_revision=changed_revision,
     )
 
 
@@ -403,5 +405,4 @@ def test_core_ticket_api_rejects_legacy_matrix_context_mapping():
         expected_message_context=legacy_context,
         expected_system_name="crypto-trader",
         expected_service_name=None,
-        expected_revision=revision,
     )

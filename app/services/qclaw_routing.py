@@ -484,9 +484,18 @@ def issue_ticket(
     message_context: MessageContext | Mapping[str, Any],
     system_name: str,
     service_name: str | None,
-    routing_config_revision: str,
+    routing_config_revision: str | None = None,
 ) -> RoutingTicket:
-    """签发 HMAC-SHA256 签名的路由票据，15 分钟有效。"""
+    """签发 HMAC-SHA256 签名的路由票据，15 分钟有效。
+
+    routing_config_revision 仅为历史调用点兼容保留，**不写入签名 payload**：
+    它是全局路由配置快照，任何系统改路由字段都会让它变化，既不参与校验
+    （见 verify_ticket），又白占 60+ 字符——而票据越长，调用方（LLM agent）
+    逐字节搬运时抄写失真的概率越高（2026-09-16 实测：5 次里 4 次在固定偏移
+    把 1 个字符抄错，HMAC 验签失败导致执行计划根本建不出来）。
+    revision 仍由 RoutingDecision / resolve 结果单独返回，信息不丢失。
+    历史上带该字段的在途票据仍可正常验签（校验不读取它）。
+    """
     context = _strict_message_context(message_context)
     issued_at = datetime.now(timezone.utc)
     expires_at = issued_at + timedelta(seconds=QCLAW_APPROVAL_TTL_SECONDS)
@@ -496,7 +505,6 @@ def issue_ticket(
         "message_context": context.to_dict(),
         "system_name": system_name,
         "service_name": service_name,
-        "routing_config_revision": routing_config_revision,
         "issued_at": issued_at.isoformat(),
         "expires_at": expires_at.isoformat(),
         "nonce": nonce,
@@ -514,27 +522,47 @@ def issue_ticket(
     return RoutingTicket(ticket=ticket, digest=digest, expires_at=expires_at)
 
 
-def _decode_ticket_payload(ticket_str: str) -> dict | None:
-    """验签并解码路由票据 payload；签名无效/格式非法返回 None。
+def inspect_ticket(ticket_str: str) -> tuple[dict | None, str]:
+    """验签并解码路由票据，返回 (payload, 原因码)。
 
-    供校验方在未显式传 service_name 时读取票据自身绑定的目标服务名。
+    原因码：ok / empty / format（缺少 "." 或段数不对）/ signature（HMAC 不符）/
+    decode（payload 非合法 base64-UTF8-JSON 或不是对象）。
+
+    调用方据此给出可定位、可自愈的报错：把「签名不符（被改写）」与「过期」
+    「绑定到另一个消息目标」区分开，才不会被笼统的“票据无法解析”卡住反复重试。
     """
-    if not ticket_str or "." not in ticket_str:
-        return None
+    if not ticket_str:
+        return None, "empty"
+    if "." not in ticket_str:
+        return None, "format"
     parts = ticket_str.rsplit(".", 1)
     if len(parts) != 2:
-        return None
+        return None, "format"
     payload_b64, sig = parts
     try:
         key = _get_signing_key().encode("utf-8")
         expected_sig = hmac.new(key, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected_sig):
-            return None
+            return None, "signature"
+    except Exception:
+        return None, "signature"
+    try:
         payload_json = base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8")
         payload = json.loads(payload_json)
-        return payload if isinstance(payload, dict) else None
     except Exception:
-        return None
+        return None, "decode"
+    if not isinstance(payload, dict):
+        return None, "decode"
+    return payload, "ok"
+
+
+def _decode_ticket_payload(ticket_str: str) -> dict | None:
+    """验签并解码路由票据 payload；签名无效/格式非法返回 None。
+
+    供校验方在未显式传 service_name 时读取票据自身绑定的目标服务名。
+    需要知道失败原因时用 inspect_ticket()。
+    """
+    return inspect_ticket(ticket_str)[0]
 
 
 def verify_ticket(
@@ -542,15 +570,15 @@ def verify_ticket(
     expected_message_context: MessageContext | Mapping[str, Any],
     expected_system_name: str,
     expected_service_name: str | None,
-    expected_revision: str | None = None,
 ) -> bool:
     """验证路由票据：签名、过期时间、绑定字段。
 
-    expected_revision 为 None 时跳过对 payload.routing_config_revision 的比对。
-    票据校验通过消息内容、目标系统/服务与签名保证有效性；revision 是全局路由配置
-    快照，任何系统的路由字段变更都会使其变化，硬比对会让在途票据在配置变动时集体
-    失效。prepare 端已用「当前配置」重新校验房间作用域与审批人，因此跳过 revision
-    比对不削弱授权边界，反而让授权遵循最新配置。
+    票据校验靠消息内容、目标系统/服务与签名保证有效性。历史上还接受
+    expected_revision 做严格比对，**已移除**：revision 是全局路由配置快照，任何
+    系统的路由字段变更都会使其变化，硬比对会让在途票据在配置变动时集体失效；
+    prepare 端已用「当前配置」重新校验房间作用域与审批人，所以不比对 revision
+    不削弱授权边界，反而让授权遵循最新配置。自 2026-09-16 起票据 payload 也
+    不再写入该字段。
     """
     try:
         context = _strict_message_context(expected_message_context)
@@ -590,18 +618,12 @@ def verify_ticket(
     if datetime.now(timezone.utc) > expires_at:
         return False
 
-    # 验证绑定字段（message/system/service 始终硬校验）
+    # 验证绑定字段（message/system/service 硬校验；revision 不参与校验，见 docstring）
     checks = [
         ("message_context", payload.get("message_context") == context.to_dict()),
         ("system_name", payload.get("system_name") == expected_system_name),
         ("service_name", payload.get("service_name") == expected_service_name),
     ]
-    # revision 为全局配置快照：仅当调用方显式要求时才比对（严格模式），默认跳过，
-    # 避免路由配置改动导致在途票据整体失效。
-    if expected_revision is not None:
-        checks.append(
-            ("revision", payload.get("routing_config_revision") == expected_revision)
-        )
     for name, ok in checks:
         if not ok:
             return False

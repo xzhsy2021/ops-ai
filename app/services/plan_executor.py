@@ -97,7 +97,11 @@ def _infer_service_from_steps(plan: ExecutionPlan, steps, db: Session) -> str:
 
 def _service_control_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) -> dict[str, Any]:
     """服务控制（重启/停止/启动/更新）。复用 approval_executor 的 SSH 执行逻辑。"""
-    from app.services.approval_executor import ApprovalExecutor
+    from app.services.approval_executor import (
+        ApprovalExecutor,
+        MultiTargetExecutionError,
+        describe_target_failures,
+    )
 
     params = step.parameters or {}
     control_action = _pick_step_param(params, "control_action") or "restart"
@@ -139,12 +143,7 @@ def _service_control_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: S
             results.append({"server": server_name, "ok": False, "error": str(e)})
 
     success_count = sum(1 for r in results if r.get("ok"))
-    if success_count != len(results):
-        raise RuntimeError(
-            f"服务控制未全部成功: {success_count}/{len(results)} 成功 "
-            f"({[r.get('error') or 'unknown error' for r in results if not r.get('ok')]})"
-        )
-    return {
+    detail = {
         "action": "SERVICE_CONTROL",
         "control_action": control_action,
         "system": system_name,
@@ -154,6 +153,18 @@ def _service_control_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: S
         "success_count": success_count,
         "fail_count": len(results) - success_count,
     }
+    if success_count != len(results):
+        # 失败必须带逐机明细抛错（2026-09-20 exchange 事件根因）：
+        # 1) MultiTargetExecutionError.execution_result → PlanExecutor 回写 step.result，
+        #    计划详情/审计链能看到每台的 command/exit_code/stdout/stderr；
+        # 2) error_message 直接点名失败机器与报错首行，房间回执不再是 "unknown error"。
+        detail["message"] = (
+            f"服务控制未全部成功: {success_count}/{len(results)} 成功"
+            f"；失败目标 {describe_target_failures(results)}"
+        )
+        raise MultiTargetExecutionError(detail)
+    detail["message"] = f"服务控制完成: {success_count}/{len(results)} 成功"
+    return detail
 
 
 def _bg_update_handler(
@@ -165,6 +176,10 @@ def _bg_update_handler(
     包定位：优先步骤参数 package_name（文件中心），由 package_path 解析为
     OPS 本机路径；无包时 skip_upload（假定 standby 目录已有 server.zip）。
     """
+    from app.services.approval_executor import (
+        MultiTargetExecutionError,
+        describe_target_failures,
+    )
     from app.services.blue_green import execute_blue_green_update
     from app.services.package_retention import package_path
 
@@ -207,10 +222,14 @@ def _bg_update_handler(
         "rolled_back_servers": rolled,
     }
     if success_count != len(results):
-        raise RuntimeError(
+        # 与 SERVICE_CONTROL 同口径：明细随异常回写 step.result，消息点名失败机器
+        detail["message"] = (
             f"蓝绿更新未全部成功: {success_count}/{len(results)}"
             + (f"，已自动回滚 {len(rolled)} 台（{rolled}）" if rolled else "")
+            + f"；失败目标 {describe_target_failures(results)}"
         )
+        raise MultiTargetExecutionError(detail)
+    detail["message"] = f"蓝绿更新完成: {success_count}/{len(results)}"
     return detail
 
 
@@ -224,6 +243,11 @@ def _approver_ctx(plan: ExecutionPlan):
 
 def _health_check_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) -> dict[str, Any]:
     """健康检查步骤。复用 run_health_check。"""
+    from app.services.approval_executor import (
+        MultiTargetExecutionError,
+        describe_target_failures,
+        first_line,
+    )
     from app.services.tool_adapters.server_tools import run_health_check
 
     params = step.parameters or {}
@@ -239,18 +263,40 @@ def _health_check_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Sess
                 {"server": server_name, "system": system_name, "service": service_name},
                 ctx, db,
             )
-            results.append({
+            entry = {
                 "server": server_name,
                 "ok": bool(hc.get("healthy")),
                 "exit_code": hc.get("exit_code"),
-            })
+                # 健康检查失败证据（原实现只留 exit_code，stdout/stderr 全丢）：
+                # 压成首行回传，审计链能看到哪台、什么命令、报了什么。
+                "stdout": first_line(hc.get("stdout")),
+                "stderr": first_line(hc.get("stderr")),
+            }
+            if not entry["ok"]:
+                tail = first_line(hc.get("stderr")) or first_line(hc.get("stdout"))
+                entry["error"] = (
+                    f"健康检查未通过（exit_code={hc.get('exit_code')}）"
+                    + (f"：{tail}" if tail else "")
+                )
+            results.append(entry)
         except Exception as e:
             results.append({"server": server_name, "ok": False, "error": str(e)})
 
     success_count = sum(1 for r in results if r.get("ok"))
+    detail = {
+        "action": "HEALTH_CHECK",
+        "results": results,
+        "success_count": success_count,
+        "fail_count": len(results) - success_count,
+    }
     if success_count != len(results):
-        raise RuntimeError(f"健康检查未全部通过: {success_count}/{len(results)} 通过")
-    return {"action": "HEALTH_CHECK", "results": results, "success_count": success_count}
+        detail["message"] = (
+            f"健康检查未全部通过: {success_count}/{len(results)} 通过"
+            f"；失败目标 {describe_target_failures(results)}"
+        )
+        raise MultiTargetExecutionError(detail)
+    detail["message"] = f"健康检查通过: {success_count}/{len(results)}"
+    return detail
 
 
 def _release_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) -> dict[str, Any]:

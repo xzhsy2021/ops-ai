@@ -39,7 +39,9 @@ class TestEnvFileCommandGeneration:
             "compose_file": "docker-compose.yml",
             "compose_service": "",
         })
-        # 迁移前的生成逻辑（硬编码期望，锁定回归）
+        # 迁移前的生成逻辑（硬编码期望，锁定回归）。此 cfg 未带服务名，故仍退化到
+        # 「整个项目」形态；带 name 时 compose 服务名会兜底为服务名，见
+        # test_service_control_env_passthrough.py::test_compose_service_falls_back_to_ops_service_name。
         assert resolve(cfg, "restart") == "docker compose -f docker-compose.yml restart"
         assert resolve(cfg, "stop") == "docker compose -f docker-compose.yml stop"
         assert resolve(cfg, "start") == "docker compose -f docker-compose.yml up -d"

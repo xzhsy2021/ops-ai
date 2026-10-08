@@ -1040,6 +1040,212 @@ def _generic_markdown(title: str, payload: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_SECURITY_DAILY_DETAIL_LIMIT = 600
+_SECURITY_DAILY_LIST_LIMIT = 10
+
+_SECURITY_DAILY_KIND_LABELS = {
+    "login_records": "今日登录记录",
+    "login_failures": "今日登录失败次数",
+    "account_changes": "今日账户变更",
+    "fail2ban_bans": "fail2ban 封禁 IP",
+    "system_load": "系统负载",
+}
+
+
+def _security_daily_item_title(item: Dict[str, Any]) -> str:
+    """巡检项名称：优先用采集器写入的 title，缺失时按 kind 兜底。"""
+    title = str(item.get("title") or "").strip()
+    if title:
+        return title
+    kind = str(item.get("kind") or "").strip()
+    return _SECURITY_DAILY_KIND_LABELS.get(kind, kind or "巡检项")
+
+
+def _security_daily_item_summary(item: Dict[str, Any]) -> str:
+    """巡检项「结果」列：按 kind 归一化的一句话结论。"""
+    kind = str(item.get("kind") or "").strip()
+    count = item.get("count")
+    if kind == "login_records":
+        return f"成功 {int(count or 0)} 次"
+    if kind == "login_failures":
+        return f"{int(count or 0)} 次"
+    if kind == "account_changes":
+        return f"{int(count or 0)} 项"
+    if kind == "fail2ban_bans":
+        ips = [str(i) for i in (item.get("ips") or [])]
+        if not ips:
+            return "0 个"
+        head = "、".join(ips[:5])
+        return f"{len(ips)} 个：{head}" + ("…" if len(ips) > 5 else "")
+    if kind == "system_load":
+        load = item.get("load_avg") or {}
+        parts: List[str] = []
+        if isinstance(load, dict):
+            for key, label in (("min1", "1m"), ("min5", "5m"), ("min15", "15m")):
+                if load.get(key) is not None:
+                    parts.append(f"{label} {load[key]}")
+        up = item.get("uptime") or {}
+        if isinstance(up, dict) and up.get("duration"):
+            parts.append(f"up {up['duration']}")
+        return " / ".join(parts) if parts else "-"
+    if count is not None:
+        return str(count)
+    return "-"
+
+
+def _security_daily_item_detail(item: Dict[str, Any]) -> str:
+    """巡检项「明细」列：结构化子项（事件/实体/IP）优先，其次原始文本；统一截断。"""
+    kind = str(item.get("kind") or "").strip()
+    chunks: List[str] = []
+    if kind == "login_records":
+        events = item.get("events") or []
+        for ev in events[:_SECURITY_DAILY_LIST_LIMIT]:
+            if isinstance(ev, dict):
+                chunks.append(" ".join(
+                    str(ev.get(k) or "-") for k in ("user", "time", "host", "term", "exe")))
+        if len(events) > _SECURITY_DAILY_LIST_LIMIT:
+            chunks.append(f"…（共 {len(events)} 条登录事件）")
+    elif kind == "account_changes":
+        entities = [str(e) for e in (item.get("entities") or [])]
+        chunks.extend(entities[:_SECURITY_DAILY_LIST_LIMIT])
+        if len(entities) > _SECURITY_DAILY_LIST_LIMIT:
+            chunks.append(f"…（共 {len(entities)} 项账户变更）")
+    elif kind == "fail2ban_bans":
+        ips = [str(i) for i in (item.get("ips") or [])]
+        chunks.extend(ips[:_SECURITY_DAILY_LIST_LIMIT])
+        if len(ips) > _SECURITY_DAILY_LIST_LIMIT:
+            chunks.append(f"…（共 {len(ips)} 个封禁 IP）")
+    if not chunks:
+        raw = str(item.get("detail") or "").strip()
+        if raw:
+            chunks = [raw]
+    text = "\n".join(c for c in chunks if c).strip() or "-"
+    if len(text) > _SECURITY_DAILY_DETAIL_LIMIT:
+        text = text[:_SECURITY_DAILY_DETAIL_LIMIT] + "…（已截断）"
+    return text
+
+
+def _security_daily_server_status(s: Dict[str, Any]) -> str:
+    return str(s.get("status") or ("成功" if s.get("ok") else "失败"))
+
+
+def _security_daily_load_str(s: Dict[str, Any]) -> str:
+    load = (s.get("summary") or {}).get("load_avg")
+    if isinstance(load, dict):
+        load = load.get("min1")
+    return str(load) if load is not None else "-"
+
+
+def _security_daily_focus_rows(servers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """需关注的服务器：风险非 LOW / 有登录失败 / 有封禁 IP / 采集失败。"""
+    rows: List[Dict[str, Any]] = []
+    for idx, s in enumerate(servers):
+        srv_summary = s.get("summary") or {}
+        max_risk = str(s.get("max_risk") or "").upper()
+        failures = int(srv_summary.get("login_failures") or 0)
+        bans = int(srv_summary.get("banned_ips") or 0)
+        ok = bool(s.get("ok"))
+        if max_risk not in ("", "LOW") or failures > 0 or bans > 0 or not ok:
+            rows.append({"index": idx, "server": s, "max_risk": max_risk,
+                         "failures": failures, "bans": bans, "ok": ok})
+    return rows
+
+
+def _security_daily_detail_html(servers: List[Dict[str, Any]]) -> List[str]:
+    """「🔍 服务器巡检结果明细」：需关注速览 + 逐台逐项（巡检项/结果/明细）。"""
+    h: List[str] = ['<div class="card"><h2>🔍 服务器巡检结果明细</h2>']
+    focus = _security_daily_focus_rows(servers)
+    h.append('<h3>⚠️ 需关注</h3>')
+    if focus:
+        h.append('<table><thead><tr><th>服务器</th><th>状态</th><th>风险</th><th>登录失败</th>'
+                 '<th>封禁IP</th><th>风险原因</th></tr></thead><tbody>')
+        for row in focus:
+            s = row["server"]
+            reasons = _html_escape("；".join(s.get("reasons") or []) or "-")
+            max_risk = row["max_risk"] or "-"
+            risk_cls = {"HIGH": "risk-high", "MEDIUM": "risk-medium", "LOW": "risk-low"}.get(max_risk, "")
+            risk_html = f'<span class="{risk_cls}">{_html_escape(max_risk)}</span>' if risk_cls else _html_escape(max_risk)
+            h.append(
+                f'<tr><td><a href="#srv-{row["index"]}">{_html_escape(str(s.get("server") or "-"))}</a></td>'
+                f'<td>{_html_escape(_security_daily_server_status(s))}</td><td>{risk_html}</td>'
+                f'<td>{row["failures"]}</td><td>{row["bans"]}</td><td>{reasons}</td></tr>')
+        h.append('</tbody></table>')
+    else:
+        h.append('<p class="muted">无：全部服务器风险为 LOW，且无登录失败 / 封禁 IP / 采集失败。</p>')
+    h.append('<h3>🧾 逐台逐项结果</h3>')
+    if not servers:
+        h.append('<p class="muted">无采集结果。</p>')
+    for idx, s in enumerate(servers):
+        srv_summary = s.get("summary") or {}
+        max_risk = str(s.get("max_risk") or "-")
+        risk_cls = {"HIGH": "risk-high", "MEDIUM": "risk-medium", "LOW": "risk-low"}.get(max_risk, "")
+        risk_html = f'<span class="{risk_cls}">{_html_escape(max_risk)}</span>' if risk_cls else _html_escape(max_risk)
+        reasons = _html_escape("；".join(s.get("reasons") or []) or "-")
+        items = s.get("items") if isinstance(s.get("items"), list) else []
+        items_count = s.get("items_count", len(items))
+        h.append(f'<div class="srv" id="srv-{idx}">')
+        h.append(
+            f'<h3>{_html_escape(str(s.get("server") or "-"))} {risk_html} '
+            f'<span class="muted">{_html_escape(_security_daily_server_status(s))} · 巡检项 {items_count} · '
+            f'登录失败 {srv_summary.get("login_failures", "-")} · 封禁IP {srv_summary.get("banned_ips", "-")} · '
+            f'负载 {_html_escape(_security_daily_load_str(s))}</span></h3>')
+        h.append(f'<div class="muted">风险原因：{reasons}</div>')
+        if items:
+            h.append('<table><thead><tr><th>巡检项</th><th>结果</th><th>明细</th></tr></thead><tbody>')
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                h.append(
+                    f'<tr><td>{_html_escape(_security_daily_item_title(it))}</td>'
+                    f'<td>{_html_escape(_security_daily_item_summary(it))}</td>'
+                    f'<td><pre class="detail">{_html_escape(_security_daily_item_detail(it))}</pre></td></tr>')
+            h.append('</tbody></table>')
+        else:
+            h.append('<div class="muted">该服务器无逐项明细（采集失败或未返回结构化巡检项）。</div>')
+        h.append('</div>')
+    h.append('</div>')
+    return h
+
+
+def _security_daily_detail_markdown(servers: List[Dict[str, Any]]) -> List[str]:
+    """Markdown 版明细：逐台逐项（巡检项/结果/明细）。"""
+    lines: List[str] = ["## 服务器巡检结果明细", ""]
+    focus = _security_daily_focus_rows(servers)
+    lines.extend(["### 需关注", ""])
+    if focus:
+        lines.extend(["| 服务器 | 状态 | 风险 | 登录失败 | 封禁IP | 风险原因 |", "|---|---|---|---|---|---|"])
+        for row in focus:
+            s = row["server"]
+            lines.append(
+                f"| {_table_value(s.get('server'))} | {_table_value(_security_daily_server_status(s))} "
+                f"| {_table_value(row['max_risk'] or '-')} | {row['failures']} | {row['bans']} "
+                f"| {_table_value('；'.join(s.get('reasons') or []) or '-')} |")
+        lines.append("")
+    else:
+        lines.extend(["无：全部服务器风险为 LOW，且无登录失败 / 封禁 IP / 采集失败。", ""])
+    for s in servers:
+        srv_summary = s.get("summary") or {}
+        items = s.get("items") if isinstance(s.get("items"), list) else []
+        lines.append(f"### {s.get('server') or '-'}（{_security_daily_server_status(s)} / 风险 {s.get('max_risk') or '-'}"
+                     f" / 巡检项 {s.get('items_count', len(items))} / 登录失败 {srv_summary.get('login_failures', '-')}"
+                     f" / 封禁IP {srv_summary.get('banned_ips', '-')} / 负载 {_security_daily_load_str(s)}）")
+        lines.append("")
+        reasons = "；".join(s.get("reasons") or []) or "-"
+        lines.append(f"- 风险原因：{reasons}")
+        if items:
+            lines.extend(["", "| 巡检项 | 结果 | 明细 |", "|---|---|---|"])
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                detail = _security_daily_item_detail(it).replace("\n", "<br>")
+                lines.append(f"| {_table_value(_security_daily_item_title(it))} "
+                             f"| {_table_value(_security_daily_item_summary(it))} | {_table_value(detail)} |")
+        else:
+            lines.append("- 无逐项明细（采集失败或未返回结构化巡检项）。")
+        lines.append("")
+    return lines
+
+
 def _security_daily_markdown(title: str, payload: Dict[str, Any]) -> str:
     """安全日报 Markdown 报告：摘要 + 巡检到的服务器清单明细。"""
     summary = payload.get("summary") or {}
@@ -1077,6 +1283,7 @@ def _security_daily_markdown(title: str, payload: Dict[str, Any]) -> str:
     else:
         lines.append("| - | 无采集结果 | - | - | - | - | - | - |")
     lines.append("")
+    lines.extend(_security_daily_detail_markdown(servers))
     if isinstance(metadata, dict) and metadata:
         lines.extend(["## 元数据", "", "| 字段 | 值 |", "|---|---|"])
         for key, value in metadata.items():
@@ -1111,6 +1318,13 @@ h2{font-size:1.35rem;margin:24px 0 12px;color:var(--text)}
 .overview-item{padding:8px 12px;border-radius:6px;background:var(--bg)}
 .overview-item .label{font-size:.8rem;color:var(--muted)}
 .overview-item .value{font-size:1.1rem;font-weight:700}
+.srv{border-top:1px solid var(--border);margin-top:12px;padding-top:12px}
+.srv:first-of-type{border-top:none;margin-top:0;padding-top:0}
+.srv h3{font-size:1rem;margin:0 0 4px}
+h3{font-size:1.05rem;margin:16px 0 8px}
+.muted{color:var(--muted);font-size:.82rem}
+pre.detail{white-space:pre-wrap;word-break:break-word;background:var(--bg);border-radius:6px;padding:6px 8px;margin:0;font-size:.78rem;color:#2d3748;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+a{color:var(--accent)}
 table{width:100%;border-collapse:collapse;font-size:.875rem;margin:8px 0}
 th,td{padding:6px 10px;text-align:left;border-bottom:1px solid var(--border)}
 th{background:var(--bg);font-weight:600;white-space:nowrap}
@@ -1137,19 +1351,17 @@ code{background:var(--bg);padding:1px 4px;border-radius:3px;font-size:.85em}
     h.append('<div class="card"><h2>🖥️ 巡检到的服务器</h2>')
     h.append('<table><thead><tr><th>服务器</th><th>状态</th><th>风险</th><th>巡检项</th><th>登录失败</th><th>封禁IP</th><th>负载</th><th>风险原因</th></tr></thead><tbody>')
     if servers:
-        for s in servers:
+        for idx, s in enumerate(servers):
             srv_summary = s.get("summary") or {}
-            load = srv_summary.get("load_avg")
-            if isinstance(load, dict):
-                load = load.get("min1")
-            load_str = _html_escape(str(load)) if load is not None else "-"
+            load_str = _html_escape(_security_daily_load_str(s))
             reasons = _html_escape("；".join(s.get("reasons") or []) or "-")
             max_risk = str(s.get("max_risk") or "-")
             risk_cls = {"HIGH": "risk-high", "MEDIUM": "risk-medium", "LOW": "risk-low"}.get(max_risk, "")
             risk_html = f'<span class="{risk_cls}">{_html_escape(max_risk)}</span>' if risk_cls else _html_escape(max_risk)
-            status = s.get("status") or ("成功" if s.get("ok") else "失败")
+            status = _security_daily_server_status(s)
             h.append(
-                f'<tr><td>{_html_escape(str(s.get("server") or "-"))}</td><td>{_html_escape(str(status))}</td>'
+                f'<tr><td><a href="#srv-{idx}">{_html_escape(str(s.get("server") or "-"))}</a></td>'
+                f'<td>{_html_escape(str(status))}</td>'
                 f'<td>{risk_html}</td><td>{s.get("items_count", "-")}</td>'
                 f'<td>{srv_summary.get("login_failures", "-")}</td><td>{srv_summary.get("banned_ips", "-")}</td>'
                 f'<td>{load_str}</td><td>{reasons}</td></tr>'
@@ -1157,6 +1369,7 @@ code{background:var(--bg);padding:1px 4px;border-radius:3px;font-size:.85em}
     else:
         h.append('<tr><td colspan="8">无采集结果</td></tr>')
     h.append('</tbody></table></div>')
+    h.extend(_security_daily_detail_html(servers))
     if isinstance(metadata, dict) and metadata:
         h.append('<div class="card"><h2>📋 元数据</h2><table><thead><tr><th>字段</th><th>值</th></tr></thead><tbody>')
         for key, value in metadata.items():

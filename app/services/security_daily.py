@@ -488,11 +488,35 @@ def aggregate_and_archive(db: Session, results: List[Dict[str, Any]], *,
     login_failures_total = sum(int((r.get("summary") or {}).get("login_failures") or 0) for r in ok)
     banned_ips_total = sum(int((r.get("summary") or {}).get("banned_ips") or 0) for r in ok)
 
+    # 报告需要「逐项明细」，而采集结果 dict 只带计数（避免工具返回体/会话上下文膨胀）；
+    # 因此这里按 report_date 从 security_daily_reports 回读结构化 items 注入报告载荷。
+    detail_by_server: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        wanted = [str(r.get("server") or "") for r in ok if r.get("server")]
+        if wanted:
+            rows = (db.query(SecurityDailyReport.server_name, SecurityDailyReport.items)
+                    .filter(SecurityDailyReport.report_date == report_date,
+                            SecurityDailyReport.server_name.in_(wanted))
+                    .all())
+            for srv_name, srv_items in rows:
+                if isinstance(srv_items, list) and srv_items:
+                    detail_by_server[str(srv_name)] = srv_items
+    except Exception as exc:  # 明细回读失败不影响归档：报告降级为「无逐项明细」
+        logger.warning("security_daily detail load failed: %s", exc)
+
+    servers_payload: List[Dict[str, Any]] = []
+    for r in results:
+        entry = dict(r)
+        srv_items = detail_by_server.get(str(r.get("server") or ""))
+        if srv_items:
+            entry["items"] = srv_items
+        servers_payload.append(entry)
+
     payload = {
         "title": f"每日安全巡检日报 {report_date}",
         "report_date": report_date,
         "server_count": len(results),
-        "servers": results,
+        "servers": servers_payload,
         "summary": {
             "report_date": report_date,
             "server_count": len(results),

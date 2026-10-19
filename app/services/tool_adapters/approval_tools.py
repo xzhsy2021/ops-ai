@@ -586,6 +586,23 @@ def _approval_reply_template(
         return beijing.strftime("%Y-%m-%d %H:%M:%S") + "（北京时间）"
 
     steps = steps or []
+    # 目标兜底：服务级计划（SERVICE_CONTROL 等）的目标服务器写在**步骤参数**里，
+    # plan.targets 通常为空。此前只读 plan.targets，回执里恒缺「目标」行，Agent
+    # 只能自己再发一条消息复述目标机（2026-09-28 实测的房间第二条消息）。
+    if not targets and steps:
+        collected: list[str] = []
+        for _s in steps:
+            _action = _s.get("action_type") if isinstance(_s, dict) else getattr(_s, "action_type", "")
+            _params = _s.get("parameters") if isinstance(_s, dict) else getattr(_s, "parameters", None)
+            try:
+                _details = step_approval_details(str(_action or ""), _params, None) or {}
+            except Exception:
+                _details = {}
+            for _t in (_details.get("targets") or []):
+                _t = str(_t)
+                if _t and _t not in collected:
+                    collected.append(_t)
+        targets = collected
     if steps:
         step_line = " → ".join(
             _STEP_VERBS.get(str(s.get("action_type") or s.get("action_type")).strip().upper()
@@ -604,7 +621,14 @@ def _approval_reply_template(
         f"- 确认短语：`{short_code}`",
     ]
     if approvers:
-        lines.append(f"- 指定审批人：`{'、'.join(approvers)}`")
+        # 2026-10-19：审批人渲染成 matrix.to 链接（Element 会按「提及自己」处理并推送），
+        # 纯文本 `@id` 不产生 m.mentions，审批人只能靠人盯房间。
+        _links: list[str] = []
+        for _a in approvers:
+            _mid = _matrix_id_of(_a)
+            _label = _display_approver(_a)
+            _links.append(f"[{_label}](https://matrix.to/#/{_mid})" if _mid.startswith("@") else _label)
+        lines.append(f"- 指定审批人：{'、'.join(_links)}")
     if service_name:
         lines.append(f"- 服务：`{service_name}`")
     if system_name:
@@ -685,6 +709,21 @@ def _display_approver(value: str) -> str:
     return f"{human}（{mx}）"
 
 
+def _matrix_id_of(value: str) -> str:
+    """通道身份 → 裸 Matrix ID（2026-10-19 追加）。
+
+    ``matrix:default:@jack.han:hubtel.xyz`` → ``@jack.han:hubtel.xyz``；
+    非 Matrix 身份（``admin`` / ``u-1``）原样返回，供 ``reply_mentions`` 与
+    matrix.to 链接使用——纯文本 ``@id`` 不会产生 ``m.mentions``，审批人收不到推送。
+    """
+    raw = str(value or "").strip()
+    if raw.startswith("matrix:"):
+        parts = raw.split(":", 2)
+        if len(parts) == 3:
+            return parts[2].strip()
+    return raw
+
+
 def _execution_reply_template(plan) -> str:
     """执行完成后的固定格式回执（Agent 原样转发，禁止自由发挥/重复播报过程）。
 
@@ -755,6 +794,82 @@ def _execution_reply_template(plan) -> str:
         lines.append(f"对象：`{scope}`")
     if plan.failure_reason:
         lines.append(f"失败原因：`{plan.failure_reason[:200]}`")
+    lines.append("")
+    lines.append("（过程细节已收敛，如需完整证据链：审计页 → 操作链路回放）")
+    return "\n".join(lines)
+
+
+def _action_reply_template(approval) -> str:
+    """单动作工单执行完成后的固定格式回执（Agent 原样转发，禁止自由发挥）。
+
+    与 _execution_reply_template 同一责任分配与收敛原则：只报结果态（动作 ✅/❌ +
+    摘要首行截断 120 字），逐目标 stdout/stderr 留在结构化字段与审计链路里。
+
+    2026-09-28 补：action 路径（SERVICE_CONTROL / EXEC_REMOTE / FILE_UPLOAD …，由
+    ops.approval.execute 消费）此前**没有**回执模板，Agent 只能把整个响应（消息上下文
+    + execution_result 逐目标明细 + 目标机 + 命令）自己组织成房间消息，表现为
+    「又回退到全部返回」。此处与计划路径（_execution_reply_template）对齐。
+    """
+    action_type = str(getattr(approval, "action_type", "") or "").strip().upper()
+    verb = _STEP_VERBS.get(action_type, action_type or "操作")
+    status = str(getattr(approval, "status", "") or "")
+    mark = "✅" if status == "SUCCEEDED" else ("❌" if status in ("FAILED", "REJECTED", "EXPIRED") else "⏳")
+    failure = str(getattr(approval, "failure_reason", "") or "")
+    result_text = ""
+    raw = getattr(approval, "execution_result", None)
+    if isinstance(raw, str):
+        try:
+            import json as _json
+            raw = _json.loads(raw)
+        except Exception:
+            result_text = raw
+    if isinstance(raw, dict) and not result_text:
+        for key in ("message", "summary", "detail", "error"):
+            if raw.get(key):
+                result_text = str(raw[key])
+                break
+        inner = raw.get("result")
+        if not result_text and isinstance(inner, dict):
+            for key in ("message", "summary", "detail", "error"):
+                if inner.get(key):
+                    result_text = str(inner[key])
+                    break
+    elif raw is not None and not result_text:
+        result_text = str(raw)
+    if failure:
+        result_text = failure
+
+    line = f"- {verb} {mark} `{status}`"
+    stripped = result_text.strip()
+    if stripped:
+        line += f"：{stripped.splitlines()[0][:120]}"
+
+    status_emoji = {"SUCCEEDED": "✅", "FAILED": "❌"}.get(status, "⏳")
+    approver_display = _display_approver(getattr(approval, "approved_by", "") or "")
+    if getattr(approval, "temporary_grant_id", None):
+        approver_display += "（临时自审批授权）"
+    approval_id = str(getattr(approval, "id", "") or "")
+    lines = [
+        f"{status_emoji} 执行{'成功完成' if status == 'SUCCEEDED' else '已结束'}",
+        "",
+        f"工单 `{approval_id[:8]}...` {status}",
+        "",
+        line,
+        "",
+        f"审批人：{approver_display}｜审计 ID {approval_id}",
+    ]
+    system_name = getattr(approval, "system_name", "") or ""
+    if system_name:
+        scope = f"{system_name}"
+        service_name = getattr(approval, "service_name", "") or ""
+        environment = getattr(approval, "environment", "") or ""
+        if service_name:
+            scope += f"/{service_name}"
+        if environment:
+            scope += f"（{environment}）"
+        lines.append(f"对象：`{scope}`")
+    if failure:
+        lines.append(f"失败原因：`{failure[:200]}`")
     lines.append("")
     lines.append("（过程细节已收敛，如需完整证据链：审计页 → 操作链路回放）")
     return "\n".join(lines)
@@ -1360,8 +1475,21 @@ def approval_prepare_service_control(args, ctx, db):
         "action_label": action_label,
         "targets": args["targets"],
         "authorized_approvers": approvers,
+        # 2026-10-19：审批人裸 Matrix ID 列表。Agent 发送回执时应作为 m.mentions.user_ids
+        # 传下去（message 工具不支持 mentions 时保留回执里的 matrix.to 链接，同样能触发通知）。
+        "reply_mentions": [_matrix_id_of(_a) for _a in approvers],
         # 固定格式回执模板：Agent 原样转发到房间，不要自由改写
         "reply_template": reply_template,
+        "next_step": (
+            "把 reply_template 原样发到房间等待审批——这是房间唯一消息，只发这一条"
+            "（发出后立即结束回合，不得再补发收尾/总结/确认消息；回执里的 matrix.to 审批人"
+            "链接必须原样保留；reply_mentions 是审批人 Matrix ID，若 message 工具支持 "
+            "mentions 参数请一并传入）："
+            "不要再补发第二条状态汇报或参数明细（目标机、命令、env 等结构化字段留给程序与 OPS 审批页）。"
+            "审批人在同一房间回复「批准 <短语>」后调用 ops.approval.execute："
+            "approval_id=本结果 approval_id、short_code=审批消息里的完整短语、"
+            "room_id=审批消息所在房间、approver_matrix_id=审批人 Matrix ID。"
+        ),
     }
 
 
@@ -1615,8 +1743,23 @@ def approval_prepare_exec(args, ctx, db):
         "mode": mode,
         "template_id": template_id,
         "authorized_approvers": approvers,
+        # 2026-10-19：审批人裸 Matrix ID 列表。Agent 发送回执时应作为 m.mentions.user_ids
+        # 传下去（message 工具不支持 mentions 时保留回执里的 matrix.to 链接，同样能触发通知）。
+        "reply_mentions": [_matrix_id_of(_a) for _a in approvers],
         # 固定格式回执模板：Agent 原样转发到房间，不要自由改写
         "reply_template": reply_template,
+        "next_step": (
+            "把 reply_template 原样发到房间等待审批——这是房间唯一消息，只发这一条"
+            "（发出后立即结束回合，不得再补发收尾/总结/确认消息；回执里的 matrix.to 审批人"
+            "链接必须原样保留；reply_mentions 是审批人 Matrix ID，若 message 工具支持 "
+            "mentions 参数请一并传入）："
+            "不要再补发第二条状态汇报或参数明细（命令逐字块、SHA256、目标机等结构化字段"
+            "留给程序与 OPS 审批页）。审批人在同一房间回复「批准 <短语>」"
+            + ("（生产环境还要在同一条消息里带上 prod_confirm_text 从句）" if _prod_confirm_clause(db, environment) else "")
+            + "后调用 ops.approval.execute：approval_id=本结果 approval_id、"
+            "short_code=审批消息里的完整短语、room_id=审批消息所在房间、"
+            "approver_matrix_id=审批人 Matrix ID。"
+        ),
     }
 
 
@@ -1729,6 +1872,9 @@ def approval_prepare_file_upload(args, ctx, db):
         "remote_path": remote_path,
         "overwrite": action_parameters.get("overwrite", False),
         "authorized_approvers": approvers,
+        # 2026-10-19：审批人裸 Matrix ID 列表。Agent 发送回执时应作为 m.mentions.user_ids
+        # 传下去（message 工具不支持 mentions 时保留回执里的 matrix.to 链接，同样能触发通知）。
+        "reply_mentions": [_matrix_id_of(_a) for _a in approvers],
     }
 
 
@@ -1821,10 +1967,18 @@ def approval_execute(args, ctx, db):
         "executed_at": approval.executed_at.isoformat() if approval.executed_at else None,
         "execution_result": approval.execution_result,
         "failure_reason": approval.failure_reason,
+        # 固定格式回执模板：Agent 原样发送到房间作为唯一回报——不要自行把
+        # execution_result 逐目标明细 / 命令 / 环境变量另组一条消息播报。
+        "reply_template": _action_reply_template(approval),
         "message": (
             f"审批已通过，操作 {approval.action_type} 执行{'成功' if approval.status == 'SUCCEEDED' else '失败'}"
             if approval.status in ("SUCCEEDED", "FAILED")
             else f"审批已通过，操作 {approval.action_type} 状态: {approval.status}"
+        ),
+        "next_step": (
+            "把 reply_template 原样发送到房间作为唯一回报——只发这一条："
+            "不要再补发第二条状态汇报或执行明细（逐目标 stdout/stderr、命令、耗时、"
+            "环境变量等留在结构化字段与审计链路里，需要时看 OPS 审计页操作链路回放）。"
         ),
     }
 
@@ -2124,6 +2278,9 @@ def approval_prepare_plan(args, ctx, db):
             for s in plan.steps
         ],
         "authorized_approvers": approvers,
+        # 2026-10-19：审批人裸 Matrix ID 列表。Agent 发送回执时应作为 m.mentions.user_ids
+        # 传下去（message 工具不支持 mentions 时保留回执里的 matrix.to 链接，同样能触发通知）。
+        "reply_mentions": [_matrix_id_of(_a) for _a in approvers],
         # 生产环境额外确认从句（第 4 层 strict_prod_confirmation）：非 null 时
         # 审批人必须把这一句与确认短语写在同一条消息里，否则 execute_plan 会拒绝。
         "prod_confirm_text": prod_confirm_text or None,
@@ -2131,7 +2288,12 @@ def approval_prepare_plan(args, ctx, db):
         # 不要自由改写/截断/重排；如需自定义展示，使用上面的结构化字段自组。
         "reply_template": reply_template,
         "next_step": (
-            "把 reply_template 原样发到房间等待审批——这是唯一需要播报的消息；"
+            "把 reply_template 原样发到房间等待审批——这是房间唯一消息，只发这一条"
+            "（发出后立即结束回合，不得再补发收尾/总结/确认消息；回执里的 matrix.to 审批人"
+            "链接必须原样保留；reply_mentions 是审批人 Matrix ID，若 message 工具支持 "
+            "mentions 参数请一并传入）："
+            "不要再补发第二条状态汇报或参数明细（目标机 / env / compose_args / 步骤明细 / "
+            "计划字段）——结构化字段是给程序与 OPS 执行计划详情页用的；"
             "扫描房间/读事件/核对附件等中间动作静默执行，不要把过程复述到房间。"
             "当审批人在同一房间回复"
             f"「批准 {short_code}"
@@ -2273,7 +2435,8 @@ def approval_execute_plan(args, ctx, db):
     }
     if plan.status == "SUCCEEDED":
         result["next_step"] = (
-            f"把 reply_template 原样发送到房间作为唯一回报——这是本次执行的完整结果，"
+            f"把 reply_template 原样发送到房间作为唯一回报——只发这一条（不要再补发"
+            f"第二条状态汇报 / 参数明细 / 过程复述）：这是本次执行的完整结果，"
             "一个字都不要改：不改写审批人名（模板已含 Jun（@jun:hubtel.xyz）形态与"
             "自审批标注），不追加过程复述、步骤流水、扫描/轮询细节、历史计划说明或"
             f"重复回执。旧短语撞上新计划等碰撞场景：房间只发本回执，额外加一句"
@@ -2305,6 +2468,40 @@ def approval_execute_plan(args, ctx, db):
     else:
         result["next_step"] = f"计划 {plan.id} 状态 {plan.status}：等待执行完成或人工介入。"
     return result
+
+
+def _missing_plan_error(plan_id: str, db) -> dict:
+    """执行计划 id 查不到时，先分辨是不是旧链路的发布计划。
+
+    旧链路 ops.create_deploy_plan 写的是 tool_plans（plan_type=deploy/rollback），
+    与本工具的 execution_plans 是两套表。直接回"执行计划不存在"会让调用方误判为
+    数据丢失或接口故障（2026-09-24 实际踩到：id 5cbaf330... 无法 reject）。
+    此处只做只读判定与说明，不提供旧链路的拒绝/删除能力。
+    """
+    from app.db.models import ToolPlan
+
+    legacy = db.query(ToolPlan).filter(ToolPlan.id == plan_id).first()
+    if legacy is not None:
+        return {
+            "ok": False,
+            "plan_id": plan_id,
+            "error": "该 id 属于旧链路的发布计划（tool_plans），不是审批执行计划，无法 reject",
+            "legacy_plan": {
+                "plan_type": legacy.plan_type,
+                "status": legacy.status,
+                "source_tool": legacy.source_tool,
+                "system": legacy.system,
+                "service": legacy.service,
+                "environment": legacy.environment,
+                "created_at": legacy.created_at,
+            },
+            "hint": (
+                "旧链路（ops.create_deploy_plan）已按 L4 禁用且没有执行入口；查询用 "
+                "ops.get_deploy_plan / ops.list_deploy_plans；确需清理请由管理员直接删除 "
+                "tool_plans 表该行（execution_plans 侧无需处理）"
+            ),
+        }
+    return {"ok": False, "error": "执行计划不存在", "plan_id": plan_id}
 
 
 # ──────────────────────────────────────────────────────────────
@@ -2339,7 +2536,7 @@ def approval_reject_plan(args, ctx, db):
 
     plan = db.query(ExecutionPlan).filter(ExecutionPlan.id == args["plan_id"]).first()
     if not plan:
-        return {"ok": False, "error": "执行计划不存在", "plan_id": args["plan_id"]}
+        return _missing_plan_error(args["plan_id"], db)
 
     if plan.status != "PENDING_APPROVAL":
         return {

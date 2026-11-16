@@ -1285,6 +1285,54 @@ def _as_target_list(value) -> list[str]:
     return [str(item).strip() for item in items if str(item or "").strip()]
 
 
+_TARGETS_REQUIRED_LABELS = {
+    "FILE_UPLOAD": "文件上传",
+    "SERVICE_CONTROL": "服务控制",
+    "HEALTH_CHECK": "健康检查",
+    "RELEASE": "发布",
+    "ROLLBACK": "回滚",
+    "DML": "数据变更",
+}
+
+
+def _require_step_targets(steps: list[dict], plan_targets, message_context=None) -> None:
+    """建单期闸门：需要目标服务器的步骤必须能解析出非空 targets，否则拒绝建单。
+
+    normalize 阶段只做"给了就上提"，如果三处都没给，计划会以 targets=[] 建单成功，
+    直到执行期才炸（2026-11-16 探针 6a2c739b：FILE_UPLOAD 无 targets 仍能建单，
+    拉取附件先成功、上传才失败，房间只看到 PARTIAL_FAILED）。这里把缺陷前移到建单期，
+    错误信息直接告诉 agent 怎么补，避免半执行状态。
+    """
+    plan_list = _as_target_list(plan_targets) if _has_value(plan_targets) else []
+    offenders: list[str] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        action_type = str(step.get("action_type") or "").strip()
+        if action_type not in _TARGETS_STEP_TYPES:
+            continue
+        parameters = step.get("parameters") or {}
+        action_parameters = parameters.get("action_parameters") or {}
+        value = parameters.get("targets")
+        if not _has_value(value):
+            value = action_parameters.get("targets")
+        if not _has_value(value) and plan_list:
+            value = plan_list
+        if not _has_value(value):
+            key = str(step.get("step_key") or action_type).strip() or action_type
+            offenders.append(f"{key}({action_type} {_TARGETS_REQUIRED_LABELS.get(action_type, action_type)})")
+    if offenders:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "以下步骤没有目标服务器，已拒绝建单："
+                + "、".join(offenders)
+                + "。targets 必须写在步骤 parameters 顶层（不要只写在 action_parameters 里），"
+                "或在计划级 targets 给出；传服务器名即可，先用 ops.list_servers 或 facts 确认名称。"
+            ),
+        )
+
+
 def _normalize_matrix_pull_steps(steps: list[dict], message_context, args: dict | None = None) -> list[dict]:
     """计划步骤参数规范化（2026-09-01，两级）。
 
@@ -2212,9 +2260,11 @@ def approval_prepare_plan(args, ctx, db):
         channel=message_context.channel,
         channel_account_id=message_context.channel_account_id,
     )
-    steps = _freeze_file_upload_plan_steps(
-        _normalize_matrix_pull_steps(args["steps"], message_context, args), db
-    )
+    normalized_steps = _normalize_matrix_pull_steps(args["steps"], message_context, args)
+    # 建单期硬闸门：需要目标服务器的步骤解析不出 targets 直接拒绝，
+    # 不允许以 targets=[] 建单、等到执行期才炸（2026-11-16 探针 6a2c739b）。
+    _require_step_targets(normalized_steps, args.get("targets"), message_context)
+    steps = _freeze_file_upload_plan_steps(normalized_steps, db)
     service = ExecutionPlanService(db)
 
     # 临时自审批授权：请求方为活跃授权受益人时自动附加自审批路径。

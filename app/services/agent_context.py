@@ -28,7 +28,7 @@ from typing import Any
 TOLERANCES = [
     "content_sha256 一律可不传：ops.routing.resolve_message_target 自动按消息原文（UTF-8）计算摘要；非法值（路径/文件名/截断值）会被忽略并自动补算",
     "message_context 传五字段即可（channel/channel_account_id/conversation_id/message_id/sender_id）；ops.approval.prepare_plan 原样回传 resolve 返回的 message_context，丢字段/填错值会从签名票据反填",
-    "计划步骤参数支持顶层与 action_parameters 两种层级；需要目标服务器的步骤（FILE_UPLOAD/SERVICE_CONTROL/HEALTH_CHECK/RELEASE/ROLLBACK/DML）的 targets 会在建单时按「步骤顶层 → action_parameters → 计划级 args」自动上提；MATRIX_PULL 缺 room_id/sender 时回退计划自身请求上下文",
+    "计划步骤参数支持顶层与 action_parameters 两种层级；需要目标服务器的步骤（FILE_UPLOAD/SERVICE_CONTROL/HEALTH_CHECK/RELEASE/ROLLBACK/DML）的 targets 会在建单时按「步骤顶层 → action_parameters → 计划级 args」自动上提，三处都解析不出 targets 时 prepare_plan 直接拒绝建单（不会拖到执行期）；MATRIX_PULL 缺 room_id/sender 时回退计划自身请求上下文",
     "SERVICE_CONTROL 系统级计划（service_name=None）按包名前缀在 OPS 服务表内推断服务名（如 crypto-trader-web.tar.gz → crypto-trader-web），配置内不存在则明确报错",
 ]
 

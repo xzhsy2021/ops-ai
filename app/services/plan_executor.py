@@ -54,6 +54,24 @@ def _pick_step_param(params: dict, key: str, *aliases: str):
     return None
 
 
+def _step_targets(plan: ExecutionPlan, params: dict) -> list[str]:
+    """步骤目标服务器：顶层 → action_parameters → 计划级 targets。
+
+    2026-11-16 事故（plan e4a46a04d9e0…）：agent 把 FILE_UPLOAD 的 targets 只写在
+    MATRIX_PULL 惯用的 action_parameters 里，而旧实现对这些 handler 只做
+    `params.get("targets")` 裸读 → 计划级 targets 又为空 → 执行到一半直接抛
+    「文件上传操作需要至少一个目标服务器」，前序拉取已成功、后续步骤全废。
+    SERVICE_CONTROL 早已走 `_pick_step_param` 两级读取，这里把同类步骤对齐。
+    """
+    value = _pick_step_param(params, "targets")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        value = plan.targets or []
+    if isinstance(value, str):
+        value = [value]
+    return [str(item) for item in (value or []) if str(item or "").strip()]
+
+
+
 def _infer_service_from_steps(plan: ExecutionPlan, steps, db: Session) -> str:
     """系统级计划（service_name=None）按包名/文件名前缀匹配系统服务。
 
@@ -251,9 +269,9 @@ def _health_check_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Sess
     from app.services.tool_adapters.server_tools import run_health_check
 
     params = step.parameters or {}
-    system_name = params.get("system_name") or plan.system_name
-    service_name = params.get("service_name") or plan.service_name
-    targets = params.get("targets") or plan.targets or []
+    system_name = _pick_step_param(params, "system_name", "system") or plan.system_name
+    service_name = _pick_step_param(params, "service_name", "service") or plan.service_name
+    targets = _step_targets(plan, params)
     ctx = _approver_ctx(plan)
 
     results = []
@@ -308,7 +326,7 @@ def _release_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) 
         "system_name": params.get("system_name") or plan.system_name,
         "service_name": params.get("service_name") or plan.service_name,
         "environment": params.get("environment") or plan.environment,
-        "targets": params.get("targets") or plan.targets or [],
+        "targets": _step_targets(plan, params),
         "action_parameters": params.get("action_parameters", {}),
     }
     package_name = params.get("package_name") or plan.package_name or ""
@@ -321,7 +339,7 @@ def _rollback_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session)
 
     params = step.parameters or {}
     payload = {
-        "targets": params.get("targets") or plan.targets or [],
+        "targets": _step_targets(plan, params),
         "action_parameters": params.get("action_parameters", {}),
     }
     return execute_rollback(db, payload, operator=plan.approved_by or "system")
@@ -333,7 +351,7 @@ def _dml_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) -> d
 
     params = step.parameters or {}
     payload = {
-        "targets": params.get("targets") or plan.targets or [],
+        "targets": _step_targets(plan, params),
         "action_parameters": params.get("action_parameters", {}),
     }
     return execute_dml(db, payload, operator=plan.approved_by or "system")
@@ -374,10 +392,18 @@ def _file_upload_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Sessi
         pulled_size = package_info.get("size_bytes")
         if pulled_size and not action_parameters.get("expected_size_bytes"):
             action_parameters["expected_size_bytes"] = int(pulled_size)
+    targets = _step_targets(plan, params)
+    if not targets:
+        # 失败文案要能直接指导下一步：空 targets 是建单期缺陷，不是权限/附件问题
+        raise ValueError(
+            "文件上传操作需要至少一个目标服务器：FILE_UPLOAD 步骤的 targets 为空，"
+            "计划级 targets 也为空——请在建单时把 targets 放到步骤顶层或计划 args，"
+            "不要只写在 action_parameters 里"
+        )
     payload = {
         "system_name": params.get("system_name") or plan.system_name,
         "service_name": params.get("service_name") or plan.service_name,
-        "targets": params.get("targets") or plan.targets or [],
+        "targets": targets,
         "action_parameters": action_parameters,
     }
     approval = SimpleNamespace(approved_by=plan.approved_by or "system")
@@ -478,7 +504,7 @@ def _release_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) 
         "system_name": params.get("system_name") or plan.system_name,
         "service_name": params.get("service_name") or plan.service_name,
         "environment": params.get("environment") or plan.environment,
-        "targets": params.get("targets") or plan.targets or [],
+        "targets": _step_targets(plan, params),
         "action_parameters": params.get("action_parameters", {}),
     }
     package_name = params.get("package_name") or plan.package_name or _dependency_package_name(plan, step)

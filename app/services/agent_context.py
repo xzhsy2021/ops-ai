@@ -28,7 +28,7 @@ from typing import Any
 TOLERANCES = [
     "content_sha256 一律可不传：ops.routing.resolve_message_target 自动按消息原文（UTF-8）计算摘要；非法值（路径/文件名/截断值）会被忽略并自动补算",
     "message_context 传五字段即可（channel/channel_account_id/conversation_id/message_id/sender_id）；ops.approval.prepare_plan 原样回传 resolve 返回的 message_context，丢字段/填错值会从签名票据反填",
-    "计划步骤参数支持顶层与 action_parameters 两种层级；MATRIX_PULL 缺 room_id/sender 时回退计划自身请求上下文",
+    "计划步骤参数支持顶层与 action_parameters 两种层级；需要目标服务器的步骤（FILE_UPLOAD/SERVICE_CONTROL/HEALTH_CHECK/RELEASE/ROLLBACK/DML）的 targets 会在建单时按「步骤顶层 → action_parameters → 计划级 args」自动上提；MATRIX_PULL 缺 room_id/sender 时回退计划自身请求上下文",
     "SERVICE_CONTROL 系统级计划（service_name=None）按包名前缀在 OPS 服务表内推断服务名（如 crypto-trader-web.tar.gz → crypto-trader-web），配置内不存在则明确报错",
 ]
 
@@ -42,6 +42,8 @@ FORBIDDEN = [
     "禁止在 resolve 之后停下输出中间状态（如'票据已签发但尚未创建计划'）——Step 链路必须同轮推进到等待审批",
     "禁止用 ops.exec_remote 绕过审批执行任意命令（该工具对 AI token 是 L4 硬阻断，仅管理员会话可用）；AI 的 ad-hoc 命令一律走 ops.approval.prepare_exec",
     "禁止在工具调用失败（403/400/404）后静默结束轮次——任何失败都必须用 message 工具回报房间（见 L012）",
+    "禁止计划失败后静默重建重跑：execute_plan 返回 FAILED/PARTIAL_FAILED 时，必须先把 reply_template（含失败步骤与失败原因）发到房间，再 save_lesson，然后等用户表态；禁止在房间没有失败回执的情况下直接换个计划ID再执行一遍（2026-11-16 事故：277BC5BC 部分失败后机器人零回报，前台操作人员不知道上一次已部分执行，见 L015）",
+    "房间只发 reply_template 这一条：prepare_*/execute_plan 之后不要再发第二条状态汇报、参数明细（目标机 / env / compose_args / 步骤明细 / 计划字段）、过程复述或重复回执——结构化字段是给程序与 OPS 审批页（执行计划详情）消费的，不是给房间播报用的（2026-09-28 实测：回执之后又自组一条含 目标机+步骤参数+关键点 的消息）",
 ]
 
 # ──────────────────────────────────────────────────────────────
@@ -143,6 +145,20 @@ LESSONS: list[dict[str, Any]] = [
         "status": "active",
         "severity": "info",
     },
+    {
+        "id": "L014",
+        "pattern": "要求开启/关闭 trace（调试日志）时，去改服务器 .env、或在 update_command 里写死变量前缀，或以为 restart 就能生效",
+        "guidance": "trace 这类开关按次注入：SERVICE_CONTROL 步骤的 action_parameters.env 里给 {'<开关名>': 'true'}（开关名见 facts.systems[].service_env_flags，如 system→SYSTEM_TRACE、transaction→TRANSACTION_TRACE；不传即默认 false）。env 只在 up -d 创建/重建容器时插值——必须用 control_action=update（pull+up）或 start，restart 不重建容器所以无效；复合 update_command 由 OPS 统一加 export 前缀覆盖整条链，不要自己往命令里塞变量。按次开启不粘滞：之后任何不带 env 的更新会把它关掉，要常开只能改服务器 .env",
+        "status": "active",
+        "severity": "warning",
+    },
+    {
+        "id": "L015",
+        "pattern": "执行计划 FAILED/PARTIAL_FAILED 后房间一句话都没有，agent 直接换个计划重新建单执行",
+        "guidance": "失败回执先发、再谈重做。execute_plan 返回后按状态分派：FAILED/PARTIAL_FAILED → 立刻把 reply_template（含每步 ✅/❌/⏳ 与 failure_reason）原样发到房间作为唯一失败回报，再 save_lesson 回写踩坑，最后等用户明确表态才谈重建；房间没有失败回执之前禁止创建/执行任何新计划。2026-11-16 事故：计划 e4a46a04d9e0…（工单 277BC5BC）上传步骤因 targets 缺失失败，附件已实际拉取入库、房间却零输出，操作人员只看到第二次执行的成功回执，无法判断上一次是否需要善后",
+        "status": "active",
+        "severity": "critical",
+    },
 ]
 
 # ──────────────────────────────────────────────────────────────
@@ -191,7 +207,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 4,
                 "tool": "(matrix 回复)",
-                "purpose": "把 prepare_plan 返回的 reply_template 原样发到房间，等待审批人批准",
+                "purpose": "把 prepare_plan 返回的 reply_template 原样发到房间，等待审批人批准（房间只发这一条：不要再发第二条状态汇报/参数明细/过程复述）",
             },
             {
                 "n": 5,
@@ -218,12 +234,15 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                 "step_key": "step-1-upload",
                 "action_type": "FILE_UPLOAD",
                 "parameters": {
+                    # targets 必须放步骤顶层（2026-11-16 事故：只写在 action_parameters
+                    # 里、计划级又为空 → 审批回执显示"目标：无"、执行到上传步骤才抛错）
+                    "targets": "<TARGETS>",
                     "action_parameters": {
                         "package_name": "<FRONTEND_PACKAGE>",
                         "remote_path": "<DEPLOY_PATH>/<FRONTEND_PACKAGE>",
                         "overwrite": True,
                         "confirm_path": "<DEPLOY_PATH>/<FRONTEND_PACKAGE>",
-                    }
+                    },
                 },
             },
             "SERVICE_CONTROL": {
@@ -272,7 +291,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                     "steps": "单步 SERVICE_CONTROL：control_action=restart + system_name/service_name（见 facts）+ targets",
                 },
             },
-            {"n": 3, "tool": "(matrix 回复)", "purpose": "reply_template 原样发房间等待批准"},
+            {"n": 3, "tool": "(matrix 回复)", "purpose": "reply_template 原样发房间等待批准（房间只发这一条：不要再发第二条状态汇报/参数明细/过程复述）"},
             {
                 "n": 4,
                 "tool": "ops.approval.execute_plan",
@@ -282,6 +301,65 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
         ],
         "steps_template": {},
         "hard_rules": ["服务名以 facts 区块为准，不要臆测"],
+    },
+    "service-update": {
+        "flow_id": "service-update",
+        "title": "服务更新（拉镜像 + 重建容器，支持按次 env 开关）",
+        "trigger": "更新/升级/拉镜像意图；或消息含'开 trace / trace 模式 / 调试日志 / 临时改变量'等按次开关诉求",
+        "atomic": True,
+        "parameterized": True,
+        "default_system": "crypto-trader",
+        "steps": [
+            {
+                "n": 1,
+                "tool": "ops.routing.resolve_message_target",
+                "purpose": "路由 + 签发票据",
+                "args_hint": {"message_text": "<消息原文>", "message_context": "五字段"},
+                "must_follow": "不传 content_sha256",
+            },
+            {
+                "n": 2,
+                "tool": "ops.approval.prepare_plan",
+                "purpose": "创建服务更新审批计划",
+                "args_hint": {
+                    "message_context": "<resolve 返回值原样>",
+                    "routing_ticket": "<resolve 返回的 ticket_ref 短引用，形如 ref:xxxxxxxx（推荐）；也可传 ticket 完整票据>",
+                    "system_name": "<resolve.system_name>",
+                    "environment": "test",
+                    "steps": "单步 SERVICE_CONTROL：control_action=update + system_name/service_name（见 facts）+ targets；需要按次开关（如 trace）时在该步 action_parameters.env 里给 {'<开关名>': 'true'}（开关名见 facts.service_env_flags，不传即默认 false）",
+                },
+            },
+            {"n": 3, "tool": "(matrix 回复)", "purpose": "reply_template 原样发房间等待批准（房间只发这一条：不要再发第二条状态汇报/参数明细/过程复述）"},
+            {
+                "n": 4,
+                "tool": "ops.approval.execute_plan",
+                "purpose": "批准后立即执行（pull → up -d 重建容器，env 在重建时插值生效）",
+                "args_hint": {"plan_id": "<prepare 返回>", "short_code": "<审批短语>", "room_id": "<房间>", "approver_matrix_id": "<审批人>"},
+            },
+        ],
+        "steps_template": {
+            "SERVICE_CONTROL": {
+                "step_key": "step-1-update",
+                "action_type": "SERVICE_CONTROL",
+                "parameters": {
+                    "action_parameters": {
+                        "control_action": "update",
+                        "system_name": "<SYSTEM>",
+                        "service_name": "<本次要更新的服务名，见 facts.systems[].services>",
+                        "targets": "<本次服务在目标环境的服务器列表，见 facts.systems[].service_targets>",
+                        "env": {"<开关名，见 facts.service_env_flags>": "true"},
+                    }
+                },
+            },
+        },
+        "hard_rules": [
+            "服务名与开关名以 facts 区块为准（facts.systems[].services / facts.systems[].service_env_flags），不要臆测",
+            "targets 用 facts.systems[].service_targets[<服务名>][<环境>]（服务级清单）；不要用系统级环境并集，也不要用前端流程的 targets 占位符——它可能包含未部署该服务的机器",
+            "env 只在 update/start 重建容器时插值生效；control_action=restart 不重建容器，传了也不生效",
+            "env 是按次的：不传即默认 false；按次开启不粘滞，之后任何不带 env 的更新会把它关掉",
+            "复合 update_command 由 OPS 统一加 export 前缀覆盖整条链，不要自己往命令里塞变量或改服务器 .env",
+            "回执即房间唯一消息：reply_template 原样发一条，不要再补发第二条（目标机 / env / 步骤参数 / 关键点解释）——要明细请看 OPS 执行计划详情页",
+        ],
     },
     "package-pull-release": {
         "flow_id": "package-pull-release",
@@ -308,7 +386,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
                     "steps": "step-1-pull → MATRIX_PULL（room_id/sender 可省，回退计划上下文）；step-2 → RELEASE，dependencies=[step-1-pull]",
                 },
             },
-            {"n": 3, "tool": "(matrix 回复)", "purpose": "reply_template 原样发房间等待批准"},
+            {"n": 3, "tool": "(matrix 回复)", "purpose": "reply_template 原样发房间等待批准（房间只发这一条：不要再发第二条状态汇报/参数明细/过程复述）"},
             {
                 "n": 4,
                 "tool": "ops.approval.execute_plan",
@@ -376,7 +454,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 4,
                 "tool": "(matrix 回复)",
-                "purpose": "reply_template 原样发房间，等审批人批准",
+                "purpose": "reply_template 原样发房间，等审批人批准（房间只发这一条：不要再发第二条状态汇报/参数明细/过程复述）",
             },
             {
                 "n": 5,
@@ -458,7 +536,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 4,
                 "tool": "(matrix 回复)",
-                "purpose": "reply_template 原样发房间，等批准",
+                "purpose": "reply_template 原样发房间，等批准（房间只发这一条：不要再发第二条状态汇报/参数明细/过程复述）",
             },
             {
                 "n": 5,
@@ -548,7 +626,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 3,
                 "tool": "(matrix 回复)",
-                "purpose": "把 prepare_exec 返回的 reply_template 原样发到房间（卡片含逐字命令、命令 SHA256、超时、风险提示），等待审批人批准",
+                "purpose": "把 prepare_exec 返回的 reply_template 原样发到房间（卡片含逐字命令、命令 SHA256、超时、风险提示），等待审批人批准（房间只发这一条：不要再发第二条状态汇报/参数明细/过程复述）",
             },
             {
                 "n": 4,
@@ -587,7 +665,9 @@ def _sha256_of(payload: Any) -> str:
 def _assemble_facts(db) -> dict[str, Any]:
     """facts 全自动化（Phase 3）：systems + approvers + environments，全部 OPS DB 实时组装。
 
-    - systems：每系统 services（服务表）+ rooms/approvers（message_routing）+ routing keywords
+    - systems：每系统 services（服务表）+ service_env_flags（按次开关名及默认值）+
+      service_targets（按环境的服务级目标服务器）+ rooms/approvers（message_routing）+
+      routing keywords
     - approvers：跨系统去重的审批人清单（channel/channel_account_id/sender_id）
     - environments：SystemEnvironment 表中启用环境
     agent 拿到的永远是真实存在的服务名/房间/审批人——不存在的配置进不了 pack。
@@ -614,14 +694,33 @@ def _assemble_facts(db) -> dict[str, Any]:
                 approvers.append(entry)
                 key = f"{entry['channel']}:{entry['channel_account_id']}:{entry['sender_id']}"
                 approver_index[key] = entry
-        services = sorted(
-            svc.name
-            for svc in db.query(Service).filter(Service.system_name == system.name).all()
+        service_rows = (
+            db.query(Service).filter(Service.system_name == system.name).order_by(Service.name).all()
         )
+        services = sorted(svc.name for svc in service_rows)
+        # 按次开关名（template_variables.env_flags）：agent 必须知道"哪个服务支持哪个开关、
+        # 默认值是什么"，否则只会凭记忆猜变量名（如 system→SYSTEM_TRACE、transaction→TRANSACTION_TRACE）。
+        service_env_flags: dict[str, dict[str, str]] = {}
+        # 服务级目标服务器（servers_by_env）：SERVICE_CONTROL 的 targets 权威来源。
+        # 不暴露它，agent 只能拿系统级环境并集——会把只部署在 A 机的服务推到 B 机。
+        service_targets: dict[str, dict[str, list[str]]] = {}
+        for svc in service_rows:
+            tvars = svc.template_variables if isinstance(svc.template_variables, dict) else {}
+            flags = tvars.get("env_flags")
+            if isinstance(flags, dict) and flags:
+                service_env_flags[svc.name] = {str(k): str(v) for k, v in flags.items()}
+            per_env = tvars.get("servers_by_env")
+            if isinstance(per_env, dict) and per_env:
+                service_targets[svc.name] = {
+                    str(env_name): _server_ids(raw if isinstance(raw, list) else [raw])
+                    for env_name, raw in per_env.items()
+                }
         systems.append(
             {
                 "name": system.name,
                 "services": services,
+                "service_env_flags": service_env_flags,
+                "service_targets": service_targets,
                 "rooms": rooms,
                 "approvers": [a["sender_id"] for a in approvers if a["channel"] == "matrix"],
                 "routing_keywords": [str(k) for k in (routing.get("keywords") or [])][:20],
@@ -816,6 +915,27 @@ def build_context_pack(db, ctx, *, agent_name: str = "default", channel: str = "
 _PLACEHOLDER_PATTERN = re.compile(r"<(SYSTEM|SERVICE|FRONTEND_PACKAGE|TARGETS|DEPLOY_PATH)>")
 
 
+def _server_ids(value: Any) -> list[str]:
+    """把服务器清单规范化为 ID 字符串列表。
+
+    数据库里同一字段存在两种历史写法——字符串列表（如 43.106.8.111-量化测试 - 2）
+    与 dict 列表（如 [{"id": "..."}]）。两种都必须能解析：早期只认 dict，
+    导致 SystemEnvironment 用字符串写法时 <TARGETS> 永远渲染不出来
+    （agent 拿到字面量占位符，只能自己猜目标服务器）。
+    """
+    ids: list[str] = []
+    for item in (value or []):
+        if isinstance(item, dict):
+            sid = str(item.get("id") or item.get("name") or "").strip()
+        elif isinstance(item, str):
+            sid = item.strip()
+        else:
+            sid = ""
+        if sid:
+            ids.append(sid)
+    return ids
+
+
 def _flow_binding_values(db, system_name: str) -> dict[str, Any]:
     """按系统从 DB 解析占位符实值——服务名/部署路径/目标服务器全部实时读取，
     agent 永远拿不到 DB 里不存在的配置（与 facts 同一防线）。"""
@@ -847,20 +967,13 @@ def _flow_binding_values(db, system_name: str) -> dict[str, Any]:
             template_vars = {}
         values["DEPLOY_PATH"] = str(template_vars.get("deploy_path") or "").rstrip("/")
         values["FRONTEND_PACKAGE"] = f"{frontend.name}.tar.gz"
-        # TARGETS 优先读服务自身 servers（真实清单），空则退系统环境 servers
-        servers = getattr(frontend, "servers", None) or []
-        if isinstance(servers, list):
-            ids: list[str] = []
-            for s in servers:
-                if isinstance(s, dict):
-                    sid = str(s.get("id") or s.get("name") or "").strip()
-                elif isinstance(s, str):
-                    sid = s.strip()
-                else:
-                    sid = ""
-                if sid:
-                    ids.append(sid)
-            values["TARGETS"] = ids
+        # TARGETS 三级回退：服务自身 servers → 服务 servers_by_env[test]（本部署的
+        # 权威清单）→ 系统环境 servers。每级都用 _server_ids 兼容字符串/dict 两种写法。
+        values["TARGETS"] = _server_ids(getattr(frontend, "servers", None))
+        if not values["TARGETS"]:
+            per_env = template_vars.get("servers_by_env")
+            if isinstance(per_env, dict):
+                values["TARGETS"] = _server_ids(per_env.get("test") or per_env.get("prod") or [])
     if not values["TARGETS"]:
         env_row = (
             db.query(SystemEnvironment)
@@ -868,11 +981,7 @@ def _flow_binding_values(db, system_name: str) -> dict[str, Any]:
             .first()
         )
         if env_row is not None:
-            servers = env_row.servers or []
-            values["TARGETS"] = [
-                str(s.get("id") or s.get("name") or "").strip() for s in servers if isinstance(s, dict)
-            ]
-            values["TARGETS"] = [t for t in values["TARGETS"] if t]
+            values["TARGETS"] = _server_ids(env_row.servers)
     return values
 
 
@@ -917,17 +1026,20 @@ def render_flow_guide(db, flow_id: str, system_name: str = "") -> dict[str, Any]
         return obj
 
     result = _sub(result)
-    # TARGETS 占位符是字符串，渲染后需要还原成 JSON 数组
+    # TARGETS 占位符是字符串，渲染后需要还原成 JSON 数组。
+    # 2026-11-16：targets 现在可能出现在步骤顶层（FILE_UPLOAD 等），
+    # 不再只出现在 SERVICE_CONTROL 的 action_parameters 里，改成逐步骤通用还原。
     template = result.get("steps_template") or {}
-    svc_ctrl = template.get("SERVICE_CONTROL")
-    if svc_ctrl:
-        params = svc_ctrl.get("parameters") or {}
-        nested = params.get("action_parameters")
-        if isinstance(nested, dict) and isinstance(nested.get("targets"), str):
-            try:
-                nested["targets"] = json.loads(nested["targets"])
-            except (ValueError, TypeError):
-                pass
+    for step_def in template.values():
+        if not isinstance(step_def, dict):
+            continue
+        params = step_def.get("parameters") or {}
+        for holder in (params, params.get("action_parameters")):
+            if isinstance(holder, dict) and isinstance(holder.get("targets"), str):
+                try:
+                    holder["targets"] = json.loads(holder["targets"])
+                except (ValueError, TypeError):
+                    pass
     if resolved_system:
         result["rendered_for_system"] = resolved_system
     elif system_name:

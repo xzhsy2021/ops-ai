@@ -1256,6 +1256,35 @@ def _defer_matrix_pull_fed_upload(raw_parameters: dict) -> dict:
     return deferred
 
 
+# 需要步骤级 targets 的动作类型：执行器按"顶层 → action_parameters → 计划级"读，
+# 建单期必须把同一口径固化到冻结的计划里（2026-11-16 FILE_UPLOAD 空目标事故）。
+_TARGETS_STEP_TYPES = {
+    "FILE_UPLOAD",
+    "SERVICE_CONTROL",
+    "HEALTH_CHECK",
+    "RELEASE",
+    "ROLLBACK",
+    "DML",
+}
+
+
+def _has_value(value) -> bool:
+    """非空判断：None / 空串 / 空列表都算缺失。"""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, set)):
+        return any(str(item or "").strip() for item in value)
+    return True
+
+
+def _as_target_list(value) -> list[str]:
+    """把 targets 规范成干净字符串列表（单值字符串也接受）。"""
+    items = value if isinstance(value, (list, tuple, set)) else [value]
+    return [str(item).strip() for item in items if str(item or "").strip()]
+
+
 def _normalize_matrix_pull_steps(steps: list[dict], message_context, args: dict | None = None) -> list[dict]:
     """计划步骤参数规范化（2026-09-01，两级）。
 
@@ -1269,6 +1298,10 @@ def _normalize_matrix_pull_steps(steps: list[dict], message_context, args: dict 
     - SERVICE_CONTROL：system_name/service_name 补全（顶层 args →
       action_parameters → 计划级 args），让系统级计划（service=None）
       的服务控制在创建时就有明确服务名，而不是执行时才炸
+    - 其余需要 targets 的动作（FILE_UPLOAD/HEALTH_CHECK/RELEASE/
+      ROLLBACK/DML）：targets 一律提升到步骤顶层（2026-11-16 事故：
+      FILE_UPLOAD 只把 targets 写在 action_parameters 里，计划级又为空，
+      审批回执显示"目标：无"，执行到上传步骤才抛错）
     """
     normalized = []
     for raw_step in steps:
@@ -1304,6 +1337,21 @@ def _normalize_matrix_pull_steps(steps: list[dict], message_context, args: dict 
                     value = plan_level[key]
                 if value is not None and not (isinstance(value, str) and not value.strip()):
                     parameters[key] = value
+            step["parameters"] = parameters
+        elif action_type in _TARGETS_STEP_TYPES:
+            # 2026-11-16 事故（plan e4a46a04d9e0…）：FILE_UPLOAD 的 targets 只写在
+            # action_parameters，计划级 targets 为空 → 拉取成功后上传步骤直接抛
+            # "文件上传操作需要至少一个目标服务器"。这里在建单期就把 targets 提升到
+            # 步骤顶层（顶层 → action_parameters → 计划级 args），让冻结的计划自洽。
+            parameters = dict(step.get("parameters") or {})
+            action_parameters = dict(parameters.get("action_parameters") or {})
+            value = parameters.get("targets")
+            if not _has_value(value):
+                value = action_parameters.get("targets")
+            if not _has_value(value):
+                value = (args or {}).get("targets")
+            if _has_value(value):
+                parameters["targets"] = _as_target_list(value)
             step["parameters"] = parameters
         normalized.append(step)
     return normalized
@@ -2089,7 +2137,15 @@ def _plan_steps_schema() -> dict:
             "properties": {
                 "step_key": {"type": "string", "description": "计划内唯一步骤键"},
                 "action_type": {"type": "string", "description": "Step type: SERVICE_CONTROL / FILE_UPLOAD / HEALTH_CHECK / RELEASE / ROLLBACK / DML / PACKAGE_CLEANUP / MATRIX_PULL（从 Matrix 房间拉取附件到文件中心，parameters: room_id, sender, minutes?, filename?, system?, service?, overwrite?）。注意：FILE_UPLOAD 若依赖 MATRIX_PULL（直接或间接），其包与校验和由执行时拉取结果回填——禁止携带 expected_sha256/expected_size_bytes，package_name 只能等于 MATRIX_PULL 的 filename 或省略；独立 FILE_UPLOAD 才要求 package_name 引用文件中心已存在包并冻结其校验和。"},
-                "parameters": {"type": "object", "description": "冻结的步骤参数"},
+                "parameters": {
+                    "type": "object",
+                    "description": (
+                        "冻结的步骤参数。需要目标服务器的步骤（FILE_UPLOAD / SERVICE_CONTROL / "
+                        "HEALTH_CHECK / RELEASE / ROLLBACK / DML）必须把 targets 写成步骤"
+                        "顶层字段 [\"服务器名\"]；只写在 action_parameters 里会被建单规范化上提，"
+                        "但两者都缺失时执行期必然失败。"
+                    ),
+                },
                 "dependencies": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2453,17 +2509,25 @@ def approval_execute_plan(args, ctx, db):
         result["next_step"] = (
             f"计划 {plan.id} 部分失败（成功: {succeeded_keys or '无'}；失败: {failed_keys}）。"
             "失败计划是终态：不能重试 execute_plan、不能用旧短语创建新计划。"
-            "正确动作：①把 reply_template 原样发到房间（含失败步骤摘要）；"
+            "严格按顺序执行，禁止跳步："
+            "①【先回报】把 reply_template 原样发到房间（含失败步骤摘要与失败原因）——"
+            "这一步必须先做，房间里的操作人员要先知道当前状况；"
             "②调用 ops.integration.save_lesson 回写踩坑"
-            "（pattern/guidance/evidence 带计划ID）；③请用户重新触发完整流程"
+            "（pattern/guidance/evidence 带计划ID）；"
+            "③只有在①已经发出、且用户明确表态之后，才允许讨论补偿或重建计划"
             "（附件+消息同一条）获得新审批。"
+            "严禁行为（2026-11-16 事故）：失败后在房间里一句话都不说就直接重新建单+执行，"
+            "让前台操作人员完全不知道上一次已经部分执行过（附件已拉取、部分目标已变更）。"
+            "明确禁止「静默重建」「悄悄重试」「换个计划ID再来一遍」——"
+            "没有 ① 就没有 ③。"
             "范围纪律同成功场景：回执之外不汇总房间待办、不主动接手他人请求。"
         )
     elif plan.status == "FAILED":
         result["next_step"] = (
             f"计划 {plan.id} 执行失败：{plan.failure_reason or '见失败步骤 error_message'}。"
-            "失败计划是终态：把 reply_template 原样发到房间；踩坑先 save_lesson 回写再回报；"
-            "请用户重新触发完整流程。"
+            "失败计划是终态：①【先回报】把 reply_template 原样发到房间（含失败原因）；"
+            "②save_lesson 回写踩坑；③等用户明确表态后再讨论重建。"
+            "严禁静默重建/悄悄重试：房间没有失败回执就不许开新计划（2026-11-16 事故）。"
         )
     else:
         result["next_step"] = f"计划 {plan.id} 状态 {plan.status}：等待执行完成或人工介入。"

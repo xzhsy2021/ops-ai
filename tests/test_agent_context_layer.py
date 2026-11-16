@@ -240,6 +240,7 @@ def test_flow_guide_unknown_id_returns_index(env, ctx):
         "frontend-release",
         "package-pull-release",
         "service-restart",
+        "service-update",
         "dovo-bg-release",
         "dovo-frontend-release",
         "ad-hoc-exec",
@@ -597,3 +598,178 @@ def test_pack_heartbeat_channel_carries_ops(env, ctx):
     assert "heartbeat_ops" not in plain
     # 渠道不同 → revision 不同
     assert hb_pack["pack_revision"] != plain["pack_revision"]
+
+
+# ──────────────────────────────────────────────────────────────
+# 按次 env 开关（trace）的 agent 侧同步（2026-09-24）
+# ──────────────────────────────────────────────────────────────
+
+
+def test_service_update_flow_carries_env_toggle(env, ctx):
+    """service-update 流程必须把「按次 env 开关」的用法带给 agent，
+    并写清 restart 不生效 / 不粘滞两条语义（否则 agent 只会凭记忆猜）。"""
+    r = _call(
+        env, "ops.integration.get_flow_guide",
+        {"flow_id": "service-update", "system_name": "crypto-trader"}, ctx,
+    )
+    ap = r["steps_template"]["SERVICE_CONTROL"]["parameters"]["action_parameters"]
+    assert ap["control_action"] == "update"
+    assert ap["system_name"] == "crypto-trader"
+    # service_name 刻意不自动渲染（<SERVICE> 会指向前端服务，误导更新目标），
+    # 由 agent 从 facts.systems[].services 取本次要更新的服务名
+    assert "facts.systems[].services" in ap["service_name"]
+    # targets 刻意不给 <TARGETS>（那是前端/环境级占位符，可能是未部署该服务的机器）
+    assert "service_targets" in ap["targets"]
+    assert isinstance(ap["env"], dict) and ap["env"], "更新流程必须示范 env 开关"
+    joined = " ".join(r["hard_rules"])
+    assert "restart" in joined and "service_env_flags" in joined
+
+
+def test_facts_expose_service_env_flags(env, ctx):
+    """facts 暴露每个服务的按次开关名与默认值——变量名不得靠 agent 记忆。"""
+    from app.db.models import Service
+
+    env.add(Service(
+        name="system", system_name="crypto-trader", display_name="系统",
+        template_variables={"env_flags": {"SYSTEM_TRACE": "false"}},
+    ))
+    env.commit()
+    pack = _call(env, "ops.integration.get_context_pack", {"agent_name": "t", "include_tools": False}, ctx)
+    entry = [f for f in pack["facts"]["systems"] if f["name"] == "crypto-trader"][0]
+    assert entry["service_env_flags"] == {"system": {"SYSTEM_TRACE": "false"}}
+    # 未声明开关的服务不进表（不臆测）
+    assert "crypto-trader-web" not in entry["service_env_flags"]
+
+
+def test_lesson_trace_toggle_env_present(env, ctx):
+    """教训库含 trace 按次注入条目，且随 pack 下发给 agent。"""
+    lesson = [l for l in _builtin_lessons() if l["id"] == "L014"]
+    assert lesson, "缺少 trace/env 按次注入的教训条目"
+    assert "env" in lesson[0]["guidance"] and "restart" in lesson[0]["guidance"]
+    pack = _call(env, "ops.integration.get_context_pack", {"agent_name": "t", "include_tools": False}, ctx)
+    assert any(l["id"] == "L014" for l in pack["lessons"])
+
+
+def test_lesson_failure_receipt_before_rebuild(env, ctx):
+    """计划失败后必须先回报再重建（L015），且禁令要进 pack 硬规则。
+
+    2026-11-16 事故（计划 e4a46a04…，工单 277BC5BC）：上传步骤因 targets 缺失失败，
+    附件其实已入库、房间却零输出，agent 直接换个计划重跑，操作人员无法判断上一次是否需要善后。
+    """
+    lesson = [l for l in _builtin_lessons() if l["id"] == "L015"]
+    assert lesson, "缺少「失败先回报再重建」的教训条目"
+    assert lesson[0]["severity"] == "critical"
+    assert "reply_template" in lesson[0]["guidance"]
+    pack = _call(env, "ops.integration.get_context_pack", {"agent_name": "t", "include_tools": False}, ctx)
+    assert any(l["id"] == "L015" for l in pack["lessons"])
+    forbidden = pack["capabilities"]["forbidden"]
+    assert any("静默重建重跑" in rule for rule in forbidden), forbidden
+
+
+def test_pack_revision_changes_with_env_flags(env, ctx):
+    """env_flags 变更必须改变 pack_revision——否则 agent 缓存不失效，
+    仍按旧事实（不知道开关名/默认值）执行。"""
+    from app.db.models import Service
+
+    before = _call(env, "ops.integration.get_context_pack", {"agent_name": "t", "include_tools": False}, ctx)["pack_revision"]
+    svc = env.query(Service).filter_by(name="crypto-trader-web").first()
+    svc.template_variables = dict(svc.template_variables or {}, env_flags={"SYSTEM_TRACE": "false"})
+    env.commit()
+    after = _call(env, "ops.integration.get_context_pack", {"agent_name": "t", "include_tools": False}, ctx)["pack_revision"]
+    assert before != after
+
+
+def test_facts_expose_service_targets(env, ctx):
+    """facts 暴露服务级目标服务器（servers_by_env）——SERVICE_CONTROL targets 的权威来源。"""
+    from app.db.models import Service
+
+    svc = env.query(Service).filter_by(name="crypto-trader-web").first()
+    svc.template_variables = dict(
+        svc.template_variables or {},
+        servers_by_env={"test": ["cc-test2"], "prod": [{"id": "prod-1"}]},
+    )
+    env.commit()
+    pack = _call(env, "ops.integration.get_context_pack", {"agent_name": "t", "include_tools": False}, ctx)
+    entry = [f for f in pack["facts"]["systems"] if f["name"] == "crypto-trader"][0]
+    # 字符串与 dict 两种历史写法都规范化成 ID 列表
+    assert entry["service_targets"]["crypto-trader-web"] == {"test": ["cc-test2"], "prod": ["prod-1"]}
+
+
+def test_flow_guide_targets_render_from_string_servers(env, ctx):
+    """<TARGETS> 必须能解析字符串写法。
+
+    SystemEnvironment.servers 的历史写法是字符串列表；早期只认 dict 条目，
+    导致 <TARGETS> 在真实库上永远渲染不出来（agent 拿到字面量占位符）。
+    """
+    from app.db.models import Service, SystemEnvironment
+
+    svc = env.query(Service).filter_by(name="crypto-trader-web").first()
+    svc.servers = []
+    svc.template_variables = {"deploy_path": "/data/web", "update_script": "./www.sh"}
+    env.add(SystemEnvironment(system_name="crypto-trader", name="test", servers=["cc-test1", "cc-test2"]))
+    env.commit()
+    r = _call(
+        env, "ops.integration.get_flow_guide",
+        {"flow_id": "frontend-release", "system_name": "crypto-trader"}, ctx,
+    )
+    ap = r["steps_template"]["SERVICE_CONTROL"]["parameters"]["action_parameters"]
+    assert ap["targets"] == ["cc-test1", "cc-test2"]
+
+
+def test_flow_guide_targets_prefer_service_servers_by_env(env, ctx):
+    """服务级 servers_by_env[test] 优先于系统级环境并集——避免把服务推到未部署它的机器。"""
+    from app.db.models import Service, SystemEnvironment
+
+    svc = env.query(Service).filter_by(name="crypto-trader-web").first()
+    svc.servers = []
+    svc.template_variables = {"deploy_path": "/data/web", "servers_by_env": {"test": ["cc-test2"]}}
+    env.add(SystemEnvironment(system_name="crypto-trader", name="test", servers=["cc-test1", "cc-test2"]))
+    env.commit()
+    r = _call(
+        env, "ops.integration.get_flow_guide",
+        {"flow_id": "frontend-release", "system_name": "crypto-trader"}, ctx,
+    )
+    ap = r["steps_template"]["SERVICE_CONTROL"]["parameters"]["action_parameters"]
+    assert ap["targets"] == ["cc-test2"]
+
+
+def test_pack_forbids_second_room_message(env, ctx):
+    """回执纪律必须是 pack 硬规则：agent 规划轮次时读的是 capabilities.forbidden。
+
+    实测（2026-09-28 计划 c3ec57e7…）：prepare_plan 的 next_step 已写「这是唯一需要播报的
+    消息」，但 pack 硬规则里没有这条，agent 发完固定回执后又自组一条含 目标机/步骤参数/
+    关键点 的消息——表现为「又回退到全部返回」。此处把纪律钉在 agent 真正读的层。
+    """
+    pack = _call(
+        env, "ops.integration.get_context_pack",
+        {"agent_name": "t", "include_tools": False}, ctx,
+    )
+    forbidden = pack["capabilities"]["forbidden"]
+    assert any("房间只发 reply_template" in rule for rule in forbidden), forbidden
+
+
+def test_flow_guides_require_single_room_receipt(env, ctx):
+    """每条含 (matrix 回复) 步骤的流程都要写明「房间只发这一条」；service-update 另有硬规则。"""
+    for flow_id in ("service-update", "service-restart", "frontend-release"):
+        guide = _call(env, "ops.integration.get_flow_guide", {"flow_id": flow_id}, ctx)
+        reply_steps = [s for s in guide["steps"] if s.get("tool") == "(matrix 回复)"]
+        assert reply_steps, flow_id
+        assert all("房间只发这一条" in str(s.get("purpose")) for s in reply_steps), flow_id
+    su = _call(env, "ops.integration.get_flow_guide", {"flow_id": "service-update"}, ctx)
+    assert any("回执即房间唯一消息" in rule for rule in su["hard_rules"]), su["hard_rules"]
+
+
+def test_prepare_and_execute_step_discipline(env, ctx):
+    """prepare/execute 返回的 next_step 必须点名「不要再补发第二条」。"""
+    import inspect
+
+    from app.services.tool_adapters import approval_tools
+
+    for fn in (approval_tools.approval_prepare_plan,
+               approval_tools.approval_prepare_service_control,
+               approval_tools.approval_execute,
+               approval_tools.approval_execute_plan):
+        src = inspect.getsource(fn)
+        assert "唯一消息" in src or "唯一回报" in src, fn.__name__
+        assert "第二条" in src, fn.__name__
+

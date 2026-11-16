@@ -159,13 +159,34 @@ def step_approval_details(action_type: str, parameters: dict | None, default_tar
     params = dict(parameters or {})
     if action_type == "FILE_UPLOAD":
         action_parameters = dict(params.get("action_parameters") or {})
+        merged = {**action_parameters, **params}
+        # targets 与 plan_executor._step_targets 同口径两级读取：2026-11-16 事故里
+        # targets 只写在 action_parameters，审批回执因此显示"目标：无"，审批人发现不了
+        # 执行期必然会失败的空目标。
         return {
-            "package_name": action_parameters.get("package_name") or "",
-            "remote_path": action_parameters.get("remote_path") or "",
-            "overwrite": bool(action_parameters.get("overwrite", False)),
-            "expected_sha256": action_parameters.get("expected_sha256") or "",
-            "expected_size_bytes": action_parameters.get("expected_size_bytes"),
-            "targets": list(params.get("targets") or default_targets or []),
+            "package_name": merged.get("package_name") or "",
+            "remote_path": merged.get("remote_path") or "",
+            "overwrite": bool(merged.get("overwrite", False)),
+            "expected_sha256": merged.get("expected_sha256") or "",
+            "expected_size_bytes": merged.get("expected_size_bytes"),
+            "targets": list(merged.get("targets") or default_targets or []),
+        }
+    if action_type == "SERVICE_CONTROL":
+        # 两级读取（与 plan_executor._pick_step_param 同口径）：action_parameters 嵌套
+        # 与顶层并存时以顶层为准。审批人必须看见将被注入的按次环境变量（如 *_TRACE），
+        # 否则"批准"的字面内容与实际执行不一致。
+        nested = params.get("action_parameters")
+        merged = {**nested, **params} if isinstance(nested, dict) else dict(params)
+        env = merged.get("env")
+        compose_args = merged.get("compose_args")
+        return {
+            "control_action": str(merged.get("control_action") or "restart"),
+            "system_name": str(merged.get("system_name") or merged.get("system") or ""),
+            "service_name": str(merged.get("service_name") or merged.get("service") or ""),
+            "compose_service": str(merged.get("compose_service") or ""),
+            "targets": list(merged.get("targets") or default_targets or []),
+            "env": {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {},
+            "compose_args": [str(a) for a in compose_args] if isinstance(compose_args, list) else [],
         }
     if action_type == "MATRIX_PULL":
         minutes = params.get("minutes")

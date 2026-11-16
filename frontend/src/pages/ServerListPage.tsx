@@ -502,27 +502,10 @@ requestAnimationFrame(() => {
       } else if (form.auth_type === 'key_content') {
         payload.key_content = form.key_content || null
       }
-      const selectedSrv = form.jump_host ? servers.find((s) => s.name === form.jump_host) : undefined
-      if (selectedSrv) {
-        const jumpHostConfig: Record<string, any> = {
-          name: selectedSrv.name,
-          host: selectedSrv.host,
-          port: selectedSrv.port,
-          username: selectedSrv.username || selectedSrv.user,
-        }
-        if (selectedSrv.key || selectedSrv.key_file) {
-          jumpHostConfig.key = selectedSrv.key || selectedSrv.key_file
-        }
-        if (selectedSrv.password) {
-          jumpHostConfig.password = selectedSrv.password
-        }
-        if (selectedSrv.key_content) {
-          jumpHostConfig.key_content = selectedSrv.key_content
-        }
-        payload.jump_host = jumpHostConfig
-      } else {
-        payload.jump_host = ''
-      }
+      // 只保存跳板机名称，凭据在连接时由 jump_hosts 表实时解析。
+      // 早期版本把跳板机的 key/password 快照进服务器记录，跳板机换密钥后
+      // 这些服务器仍用旧快照，必须逐台"重新保存"才能连上。
+      payload.jump_host = form.jump_host || ''
       if (editing) {
         await serverManagement.update(editing, payload)
         flash(`已更新: ${form.name}`)
@@ -561,14 +544,8 @@ requestAnimationFrame(() => {
     if (batchForm.jump_host === '__clear__') {
       updates.jump_host = '__clear__'
     } else if (batchForm.jump_host) {
-      const jumpSrv = servers.find((s) => s.name === batchForm.jump_host)
-      if (jumpSrv) {
-        const jumpCfg: Record<string, any> = { name: jumpSrv.name, host: jumpSrv.host, port: jumpSrv.port, username: jumpSrv.username || jumpSrv.user }
-        if (jumpSrv.key || jumpSrv.key_file) jumpCfg.key = jumpSrv.key || jumpSrv.key_file
-        if (jumpSrv.password) jumpCfg.password = jumpSrv.password
-        if (jumpSrv.key_content) jumpCfg.key_content = jumpSrv.key_content
-        updates.jump_host = jumpCfg
-      }
+      // 与单台保存一致：只存名称，不再快照跳板机凭据
+      updates.jump_host = batchForm.jump_host
     }
     if (batchForm.username.trim()) updates.username = batchForm.username.trim()
     if (batchForm.auth_type) updates.auth_type = batchForm.auth_type

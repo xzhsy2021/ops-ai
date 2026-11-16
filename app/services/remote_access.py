@@ -2,6 +2,7 @@
 import logging
 from typing import Optional, Dict, Any, Tuple, List
 from config_manager import get_server_by_name
+from app.config.servers import get_jump_host_by_name
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +53,7 @@ def resolve_hop_chain(server_config: Dict[str, Any]) -> List[Dict[str, Any]]:
         if isinstance(jh, dict):
             hops.append(_sanitize_hop(jh))
         elif isinstance(jh, str):
-            resolved = get_server_by_name(jh)
-            if resolved:
-                hops.append(_sanitize_hop(resolved))
-            else:
-                hops.append({"host": jh, "name": jh})
+            hops.append(_resolve_hop_reference(jh))
 
     jump_hosts = server_config.get("jump_hosts")
     if isinstance(jump_hosts, list):
@@ -64,13 +61,27 @@ def resolve_hop_chain(server_config: Dict[str, Any]) -> List[Dict[str, Any]]:
             if isinstance(h, dict):
                 hops.append(_sanitize_hop(h))
             elif isinstance(h, str):
-                resolved = get_server_by_name(h)
-                if resolved:
-                    hops.append(_sanitize_hop(resolved))
-                else:
-                    hops.append({"host": h, "name": h})
+                hops.append(_resolve_hop_reference(h))
 
     return hops
+
+
+def _resolve_hop_reference(name: str) -> Dict[str, Any]:
+    """Resolve a jump host name reference for audit display.
+
+    Servers store only the jump host *name* now, so the hop has to be looked up
+    in the jump_hosts table first — that is where bastion credentials live. The
+    servers table stays as the fallback for older deployments where a bastion
+    was modelled as an ordinary server.
+    """
+    for lookup in (get_jump_host_by_name, get_server_by_name):
+        try:
+            resolved = lookup(name)
+        except Exception:  # pragma: no cover - audit display must never raise
+            resolved = None
+        if resolved:
+            return _sanitize_hop(resolved)
+    return {"host": name, "name": name}
 
 
 def _sanitize_hop(hop: Dict[str, Any]) -> Dict[str, Any]:

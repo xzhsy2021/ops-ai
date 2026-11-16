@@ -1458,6 +1458,12 @@ APPROVAL_CONTEXT_MIGRATION: Dict[str, str] = {
     "sql": "python:backfill_approval_context",
 }
 
+JUMP_HOST_REFERENCE_MIGRATION: Dict[str, str] = {
+    "version": "084_019_jump_host_reference",
+    "name": "Replace inline jump host credential snapshots with name references",
+    "sql": "python:normalize_jump_host_references",
+}
+
 APPROVAL_CONTEXT_COLUMNS = {
     "channel": "VARCHAR(32)",
     "channel_account_id": "VARCHAR(128)",
@@ -1847,6 +1853,69 @@ def backfill_approval_context(engine) -> bool:
         _mark_applied(conn, migration)
         changed = True
     return changed
+
+
+def _jump_host_reference_resolves(conn, tables: set, reference: str) -> bool:
+    """True when a jump host with this name exists and carries any credential."""
+    if not reference:
+        return False
+    for table in ("jump_hosts", "servers"):
+        if table not in tables:
+            continue
+        row = conn.execute(
+            text(f"SELECT key, key_content, password FROM {table} WHERE name=:name"),
+            {"name": reference},
+        ).mappings().first()
+        if row and any(row.get(field) for field in ("key", "key_content", "password")):
+            return True
+    return False
+
+
+def normalize_jump_host_references(engine) -> bool:
+    """Strip inline jump host credential snapshots so only the name reference stays.
+
+    Frontends before this change stored a full jump host snapshot (host/port/key/
+    password) in servers.metadata_json["inline_jump_host"]. Every jump host
+    credential rotation then left those servers pinned to the stale copy until an
+    operator re-saved each one by hand. Writers now persist the name only and
+    ssh_client resolves credentials from jump_hosts at connect time, so the
+    snapshots are dead weight — but they still win over the column in
+    _server_row_to_dict, so they have to go.
+    """
+    migration = JUMP_HOST_REFERENCE_MIGRATION
+    with engine.begin() as conn:
+        _ensure_schema_table(conn)
+        if _is_applied(conn, migration["version"]):
+            return False
+        inspector = inspect(conn)
+        tables = set(inspector.get_table_names())
+        if "servers" in tables:
+            rows = conn.execute(
+                text("SELECT id, name, jump_host, metadata_json FROM servers")
+            ).mappings().all()
+            for row in rows:
+                metadata = _migration_json_object(row.get("metadata_json"))
+                inline = metadata.get("inline_jump_host")
+                if not isinstance(inline, dict):
+                    continue
+                reference = str(
+                    row.get("jump_host") or inline.get("name") or inline.get("host") or ""
+                ).strip()
+                if not _jump_host_reference_resolves(conn, tables, reference):
+                    # Keep the snapshot when nothing else can supply credentials,
+                    # otherwise the server would silently lose its bastion.
+                    continue
+                metadata.pop("inline_jump_host", None)
+                conn.execute(
+                    text("UPDATE servers SET metadata_json=:meta, jump_host=:jh WHERE id=:id"),
+                    {
+                        "meta": json.dumps(metadata, ensure_ascii=False) if metadata else None,
+                        "jh": reference,
+                        "id": row["id"],
+                    },
+                )
+        _mark_applied(conn, migration)
+    return True
 
 
 def _json_object(value: Any, *, key: str) -> Dict[str, Any]:
@@ -2494,4 +2563,6 @@ def run_schema_migrations(engine) -> List[str]:
         applied.append(TOOL_TOKEN_BINDING_BACKFILL_MIGRATION["version"])
     if backfill_approval_context(engine):
         applied.append(APPROVAL_CONTEXT_MIGRATION["version"])
+    if normalize_jump_host_references(engine):
+        applied.append(JUMP_HOST_REFERENCE_MIGRATION["version"])
     return applied

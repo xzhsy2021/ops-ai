@@ -941,7 +941,8 @@ def _flow_binding_values(db, system_name: str, environment: str = "") -> dict[st
     agent 永远拿不到 DB 里不存在的配置（与 facts 同一防线）。
 
     `environment` 非空时优先取该环境的目录与服务器（crypto-trader 的
-    `test-real` 有独立路径 `/data/crypto-trader-test-real`）；为空保持旧行为。
+    `test-real`：后端 `/data/crypto-trader-test-real`，前端仍在 `/data/web`
+    但换跑 `./test-real.sh`）；为空保持旧行为。
     """
     from app.db.models import Service, System, SystemEnvironment
     from app.domain.environments import env_candidate_keys

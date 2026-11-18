@@ -1,8 +1,9 @@
 """自定义环境（如 crypto-trader 的 test-real）的行为契约。
 
 2026-11-18 需求：为 crypto-trader 新增 test-real 环境——后端目录
-`/data/crypto-trader-test-real`、前端目录 `/data/web/crypto-trader-test-real`
-+ `./test-real.sh`，服务器与 test / 原 web 一致。这组测试锁住三件事：
+`/data/crypto-trader-test-real`、前端在 `/data/web` 执行 `./test-real.sh`
+（脚本自己把制品解到 `crypto-trader-test-real`），服务器与 test / 原 web
+一致。这组测试锁住三件事：
 
 1. `app.domain.environments` 的别名/候选键语义——自定义环境不被吞进
    test 别名（否则会命中 `servers_by_env['test']` 并回落到 `/data/crypto-trader`）。
@@ -101,18 +102,23 @@ def test_overlay_noop_without_environments_key():
 
 
 def test_overlay_frontend_paths():
+    """前端覆盖只换脚本、不换目录：test-real.sh 就放在 /data/web 下。
+
+    2026-11-18 现场核对：`/data/web/www.sh` 与 `/data/web/test-real.sh` 都在
+    `/data/web`，脚本自身 `cd /data/web` 后解包 `crypto-trader-web.tar.gz`
+    再 mv 成 `crypto-trader` / `crypto-trader-test-real`。因此 deploy_path
+    必须留在 /data/web（既决定 cd 目录，也决定制品上传目录），只覆盖
+    update_script。曾误配成 /data/web/crypto-trader-test-real，真跑必失败。
+    """
     tv = {
         "deploy_path": "/data/web",
         "update_script": "./www.sh",
         "environments": {
-            "test-real": {
-                "deploy_path": "/data/web/crypto-trader-test-real",
-                "update_script": "./test-real.sh",
-            }
+            "test-real": {"update_script": "./test-real.sh"},
         },
     }
     merged = apply_environment_overlay(tv, "test-real")
-    assert merged["deploy_path"] == "/data/web/crypto-trader-test-real"
+    assert merged["deploy_path"] == "/data/web"
     assert merged["update_script"] == "./test-real.sh"
 
 
@@ -145,10 +151,7 @@ def test_get_service_applies_environment_overlay(monkeypatch):
                     "deploy_path": "/data/web",
                     "update_script": "./www.sh",
                     "environments": {
-                        "test-real": {
-                            "deploy_path": "/data/web/crypto-trader-test-real",
-                            "update_script": "./test-real.sh",
-                        }
+                        "test-real": {"update_script": "./test-real.sh"},
                     },
                 }
             return _Row()
@@ -168,7 +171,8 @@ def test_get_service_applies_environment_overlay(monkeypatch):
     )
 
     cfg = svc.get_service("crypto-trader", "crypto-trader-web", environment="test-real")
-    assert cfg["template_variables"]["deploy_path"] == "/data/web/crypto-trader-test-real"
+    # 目录仍是 /data/web（脚本从那里执行、制品也传那里），只换脚本
+    assert cfg["template_variables"]["deploy_path"] == "/data/web"
     assert cfg["template_variables"]["update_script"] == "./test-real.sh"
 
     cfg_test = svc.get_service("crypto-trader", "crypto-trader-web", environment="test")
@@ -233,10 +237,7 @@ def _seed_release_db(tmp_path):
             "deploy_path": "/data/web",
             "update_script": "./www.sh",
             "environments": {
-                "test-real": {
-                    "deploy_path": "/data/web/crypto-trader-test-real",
-                    "update_script": "./test-real.sh",
-                }
+                "test-real": {"update_script": "./test-real.sh"},
             },
         },
         servers=[],
@@ -266,7 +267,7 @@ def _bind_session(monkeypatch, Session):
 
 
 def test_default_release_steps_use_environment_web_path(tmp_path, monkeypatch):
-    """test-real 发布前端时用独立目录与 test-real.sh，不回落 /data/web。"""
+    """test-real 发布前端时在 /data/web 跑 test-real.sh，不回落 ./www.sh。"""
     from app.api.deploy._shared import _default_release_steps
     from app.deploy.schemas import DeployRequest
 
@@ -281,7 +282,7 @@ def test_default_release_steps_use_environment_web_path(tmp_path, monkeypatch):
         )
         steps = _default_release_steps(req, db)
         assert steps[0]["type"] == "web_script_update"
-        assert steps[0]["config"]["deploy_path"] == "/data/web/crypto-trader-test-real"
+        assert steps[0]["config"]["deploy_path"] == "/data/web"
         assert steps[0]["config"]["update_script"] == "./test-real.sh"
 
         req_test = DeployRequest(

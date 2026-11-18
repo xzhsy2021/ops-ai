@@ -16,8 +16,8 @@ def get_service_config(params: dict, ctx, db):
     system = params.get("system", "")
     service = params.get("service", "")
     # 环境级覆盖（2026-11-18）：同一服务在不同环境可能有不同目录/脚本
-    # （crypto-trader 的 test-real 就是 /data/crypto-trader-test-real +
-    # /data/web/crypto-trader-test-real）。不传 environment 等价旧行为。
+    # （crypto-trader 的 test-real：后端 /data/crypto-trader-test-real，
+    # 前端仍在 /data/web 但换跑 ./test-real.sh）。不传 environment 等价旧行为。
     environment = str(params.get("environment") or "").strip()
     try:
         config = _inventory.get_service(system, service, environment=environment) or {}

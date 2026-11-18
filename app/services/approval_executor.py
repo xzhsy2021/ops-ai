@@ -270,6 +270,7 @@ class ApprovalExecutor:
         system_name = payload.get("system_name", "")
         service_name = payload.get("service_name", "")
         targets = payload.get("targets", [])
+        environment = str(payload.get("environment") or "").strip()
 
         if not targets:
             raise ValueError("服务控制操作需要指定目标服务器列表")
@@ -291,6 +292,7 @@ class ApprovalExecutor:
                     compose_service=compose_service,
                     env=env,
                     compose_args=compose_args,
+                    environment=environment,
                 )
                 results.append(result)
             except Exception as e:
@@ -310,6 +312,7 @@ class ApprovalExecutor:
             "control_action": control_action,
             "system": system_name,
             "service": service_name,
+            "environment": environment,
             "targets": targets,
             "results": results,
             "success_count": success_count,
@@ -497,8 +500,8 @@ class ApprovalExecutor:
             raise FileUploadExecutionError(execution_result)
         return execution_result
 
-    def _control_single_server(self, server_name: str, system: str, service: str, action: str, ctx, *, compose_service: str = "", env: dict | None = None, compose_args: list[str] | None = None) -> dict:
-        """在单台服务器上执行服务控制。"""
+    def _control_single_server(self, server_name: str, system: str, service: str, action: str, ctx, *, compose_service: str = "", env: dict | None = None, compose_args: list[str] | None = None, environment: str = "") -> dict:
+        """在单台服务器上执行服务控制（environment 决定读哪套目录/脚本）。"""
         from app.services.tool_adapters.server_tools import (
             _resolve_service_control_command,
             _check_remote_dir_exists,
@@ -507,7 +510,9 @@ class ApprovalExecutor:
             run_health_check,
         )
 
-        cfg = get_service_config({"system": system, "service": service}, ctx, self.db)
+        cfg = get_service_config(
+            {"system": system, "service": service, "environment": environment}, ctx, self.db
+        )
         if not cfg.get("found"):
             return {"server": server_name, "ok": False, "error": f"服务配置未找到: {system}/{service}"}
 

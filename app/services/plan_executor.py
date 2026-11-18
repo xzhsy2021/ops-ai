@@ -133,6 +133,9 @@ def _service_control_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: S
     compose_service = _pick_step_param(params, "compose_service") or ""
     env = _pick_step_param(params, "env")
     compose_args = _pick_step_param(params, "compose_args")
+    # 环境决定读哪套目录/脚本（crypto-trader 的 test-real 有独立路径）；
+    # 步骤未显式指定时用计划的 environment，两者都没有则沿用旧的顶层配置。
+    environment = str(_pick_step_param(params, "environment") or plan.environment or "").strip()
 
     if not targets:
         raise ValueError("服务控制步骤需要指定目标服务器列表")
@@ -154,7 +157,7 @@ def _service_control_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: S
             result = executor._control_single_server(
                 server_name, system_name, service_name, control_action,
                 _approver_ctx(plan), compose_service=compose_service,
-                env=env, compose_args=compose_args,
+                env=env, compose_args=compose_args, environment=environment,
             )
             results.append(result)
         except Exception as e:
@@ -166,6 +169,7 @@ def _service_control_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: S
         "control_action": control_action,
         "system": system_name,
         "service": service_name,
+        "environment": environment,
         "targets": targets,
         "results": results,
         "success_count": success_count,

@@ -294,12 +294,10 @@ def _server_names_for_group(group_id: str, db: Optional[Session] = None) -> List
 
 
 def _env_alias(value: Any) -> str:
-    val = _norm_name(value)
-    if val in {"prod", "production", "online", "release", "live", "线上", "生产"}:
-        return "prod"
-    if val in {"test", "testing", "qa", "stage", "staging", "uat", "dev", "测试"}:
-        return "test"
-    return val
+    """环境名归一（实现已收口到 app.domain.environments，此处保留调用壳）。"""
+    from app.domain.environments import env_alias
+
+    return env_alias(value)
 
 
 def _server_looks_like_test(server_name: str) -> bool:
@@ -1210,7 +1208,12 @@ def _merge_release_variables(req: DeployRequest, db: Optional[Session] = None) -
     svc = _find_config_service(req.system, req.service, req.environment)
     if svc:
         if isinstance(svc.get("template_variables"), dict):
-            variables.update(svc.get("template_variables") or {})
+            # 环境级覆盖已在 get_service 里合到顶层，这里顺带清掉
+            # environments 映射本身——它不该出现在发布变量里（会以字符串
+            # 形式漏进远端渲染）。2026-11-18 crypto-trader test-real 引入。
+            _tv = dict(svc.get("template_variables") or {})
+            _tv.pop("environments", None)
+            variables.update(_tv)
         for key in ("template", "display_name"):
             if key in svc:
                 variables[f"service_{key}"] = svc.get(key)
@@ -1284,6 +1287,9 @@ def _default_release_steps(req: DeployRequest, db: Session) -> List[Dict[str, An
         }]
 
     svc = _find_config_service(req.system, req.service, req.environment) or {}
+    # get_service(environment=...) 已把 template_variables["environments"][<env>]
+    # 合到顶层（2026-11-18），所以下面直接读顶层键即可拿到该环境的
+    # compose_dir / deploy_path / update_script（如 test-real 的独立目录）。
     tv = svc.get("template_variables") or {}
     template = svc.get("template", "")
     update_script = tv.get("update_script", "")

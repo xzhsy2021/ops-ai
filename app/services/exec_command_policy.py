@@ -313,10 +313,17 @@ def _check_params(template: Dict[str, Any], match: "re.Match[str]") -> Optional[
 
 
 def _template_allows_env(template: Optional[Dict[str, Any]], environment: str) -> bool:
-    """模板是否适用于该环境（env 为空视为通用）。"""
+    """模板是否适用于该环境（env 为空视为通用）。
+
+    自定义环境（如 `test-real`）继承 test 家族的模板白名单：它们同样是
+    非生产环境，用的是同一套受控/只读模板。生产判定仍只看 prod 语义，
+    所以`test-real` 拿不到只给 `prod` 开的口子。
+    """
     allowed_envs = [str(x).strip().lower() for x in ((template or {}).get("env") or [])]
     env = (environment or "").strip().lower()
-    return not allowed_envs or not env or env in allowed_envs
+    if not allowed_envs or not env or env in allowed_envs:
+        return True
+    return "test" in allowed_envs and not is_prod_environment(env)
 
 
 def match_template(
@@ -347,10 +354,10 @@ def match_template(
 
 
 def is_prod_environment(environment: str) -> bool:
-    """宽松的生产环境判定（与 tool_policy._is_prod_env 保持一致口径）。"""
-    return (environment or "").strip().lower() in {
-        "prod", "production", "online", "live", "生产", "线上",
-    }
+    """宽松的生产环境判定（统一走 app.domain.environments 的别名表）。"""
+    from app.domain.environments import is_prod_environment as _is_prod
+
+    return _is_prod(environment)
 
 
 def validate_exec_command(

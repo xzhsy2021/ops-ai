@@ -936,10 +936,15 @@ def _server_ids(value: Any) -> list[str]:
     return ids
 
 
-def _flow_binding_values(db, system_name: str) -> dict[str, Any]:
+def _flow_binding_values(db, system_name: str, environment: str = "") -> dict[str, Any]:
     """按系统从 DB 解析占位符实值——服务名/部署路径/目标服务器全部实时读取，
-    agent 永远拿不到 DB 里不存在的配置（与 facts 同一防线）。"""
+    agent 永远拿不到 DB 里不存在的配置（与 facts 同一防线）。
+
+    `environment` 非空时优先取该环境的目录与服务器（crypto-trader 的
+    `test-real` 有独立路径 `/data/crypto-trader-test-real`）；为空保持旧行为。
+    """
     from app.db.models import Service, System, SystemEnvironment
+    from app.domain.environments import env_candidate_keys
 
     values: dict[str, Any] = {"SYSTEM": system_name, "SERVICE": "", "DEPLOY_PATH": "", "TARGETS": []}
     system = db.query(System).filter(System.name == system_name).first()
@@ -965,27 +970,44 @@ def _flow_binding_values(db, system_name: str) -> dict[str, Any]:
         template_vars = getattr(frontend, "template_variables", None) or {}
         if not isinstance(template_vars, dict):
             template_vars = {}
-        values["DEPLOY_PATH"] = str(template_vars.get("deploy_path") or "").rstrip("/")
+        deploy_path = template_vars.get("deploy_path") or ""
+        if environment:
+            env_overlay = (template_vars.get("environments") or {}).get(environment)
+            if isinstance(env_overlay, dict) and env_overlay.get("deploy_path"):
+                deploy_path = env_overlay.get("deploy_path")
+        values["DEPLOY_PATH"] = str(deploy_path or "").rstrip("/")
         values["FRONTEND_PACKAGE"] = f"{frontend.name}.tar.gz"
-        # TARGETS 三级回退：服务自身 servers → 服务 servers_by_env[test]（本部署的
+        # TARGETS 三级回退：服务自身 servers → 服务 servers_by_env[<环境>]（本部署的
         # 权威清单）→ 系统环境 servers。每级都用 _server_ids 兼容字符串/dict 两种写法。
         values["TARGETS"] = _server_ids(getattr(frontend, "servers", None))
         if not values["TARGETS"]:
             per_env = template_vars.get("servers_by_env")
             if isinstance(per_env, dict):
-                values["TARGETS"] = _server_ids(per_env.get("test") or per_env.get("prod") or [])
+                keys = env_candidate_keys(environment) if environment else []
+                for key in keys + ["test", "prod"]:
+                    picked = _server_ids(per_env.get(key) or [])
+                    if picked:
+                        values["TARGETS"] = picked
+                        break
     if not values["TARGETS"]:
-        env_row = (
-            db.query(SystemEnvironment)
-            .filter(SystemEnvironment.system_name == system_name, SystemEnvironment.name == "test")
-            .first()
+        env_query = db.query(SystemEnvironment).filter(
+            SystemEnvironment.system_name == system_name
         )
+        env_row = None
+        if environment:
+            # 按环境名精确命中（含历史别名写法）再回退 test。
+            for key in env_candidate_keys(environment):
+                env_row = env_query.filter(SystemEnvironment.name == key).first()
+                if env_row is not None:
+                    break
+        if env_row is None:
+            env_row = env_query.filter(SystemEnvironment.name == "test").first()
         if env_row is not None:
             values["TARGETS"] = _server_ids(env_row.servers)
     return values
 
 
-def render_flow_guide(db, flow_id: str, system_name: str = "") -> dict[str, Any] | None:
+def render_flow_guide(db, flow_id: str, system_name: str = "", environment: str = "") -> dict[str, Any] | None:
     """返回 flow guide 并按 system_name 实例化占位符。
 
     - 未传 system_name → 用 flow 的 default_system（向后兼容：zeroclaw 现行
@@ -1005,7 +1027,7 @@ def render_flow_guide(db, flow_id: str, system_name: str = "") -> dict[str, Any]
         result["flow_revision"] = _sha256_of(guide)
         return result
 
-    values = _flow_binding_values(db, system_name) if system_name else {}
+    values = _flow_binding_values(db, system_name, environment) if system_name else {}
     missing = not values.get("SERVICE")
     resolved_system = system_name if rendered_system and values.get("SERVICE") else ""
 

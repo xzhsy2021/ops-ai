@@ -40,6 +40,7 @@ class InventoryReadService:
             return None
         from app.db.base import SessionLocal
         from app.db.repository import ServiceRepository, SystemEnvironmentRepository
+        from app.domain.environments import apply_environment_overlay
 
         with SessionLocal() as db:
             row = ServiceRepository(db).get_by_name(service_name, system_name)
@@ -70,6 +71,12 @@ class InventoryReadService:
                         if key in override:
                             payload[key] = override[key]
                     payload["template_variables"].update(override.get("template_variables") or {})
+                # 服务自己的 template_variables["environments"][<env>] 覆盖
+                # （2026-11-18）：不依赖 SystemEnvironment.service_overrides 也能
+                # 表达"该环境用哪个目录/脚本"（crypto-trader 的 test-real 就走这条）。
+                payload["template_variables"] = apply_environment_overlay(
+                    payload["template_variables"], environment
+                )
             return payload
 
     def list_groups(self, system_name: str, environment: str = None) -> Dict[str, Any]:

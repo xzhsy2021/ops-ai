@@ -15,8 +15,12 @@ _inventory = InventoryReadService()
 def get_service_config(params: dict, ctx, db):
     system = params.get("system", "")
     service = params.get("service", "")
+    # 环境级覆盖（2026-11-18）：同一服务在不同环境可能有不同目录/脚本
+    # （crypto-trader 的 test-real 就是 /data/crypto-trader-test-real +
+    # /data/web/crypto-trader-test-real）。不传 environment 等价旧行为。
+    environment = str(params.get("environment") or "").strip()
     try:
-        config = _inventory.get_service(system, service) or {}
+        config = _inventory.get_service(system, service, environment=environment) or {}
     except Exception:
         config = {}
     if not config:
@@ -566,6 +570,70 @@ def _env_prefix(env: dict | None = None) -> str:
     return " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items()) + " "
 
 
+def _has_top_level_chain(cmd: str) -> bool:
+    """检测命令串在引号外是否存在 shell 链接符（&& / || / ; / | / &）。
+
+    用于 env 前缀渲染形式的选择：复合命令的变量必须用 export 前缀才能
+    覆盖后续段；简单命令用内联 K=V 前缀即可。引号内的操作符不计数。
+    """
+    quote = ""
+    i = 0
+    n = len(cmd)
+    while i < n:
+        c = cmd[i]
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in ("'", '"'):
+            quote = c
+        elif c in ("&", "|", ";"):
+            return True
+        i += 1
+    return False
+
+
+def _env_tool_schema(example: str) -> dict:
+    """MCP 工具 input_schema 的 env 参数定义（容器创建期变量，如 trace 开关）。"""
+    return {
+        "type": "object",
+        "description": (
+            "环境变量前缀（可选，dict[str,str]），渲染到整条命令前，作用于 pull/up 等"
+            "子命令——变量在容器创建期生效（compose 插值/容器环境）。"
+            f"示例：{{{example}}}；不传即保持默认（不设置该变量）。"
+        ),
+        "additionalProperties": {"type": "string"},
+    }
+
+
+def _compose_args_tool_schema() -> dict:
+    """MCP 工具 input_schema 的 compose_args 参数定义（追加到 up/restart 子命令）。"""
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "追加到 docker compose up/restart 子命令的参数（可选，如 --force-recreate）。",
+    }
+
+
+def _parse_env_tool_args(args: dict) -> tuple[dict | None, list[str] | None]:
+    """从工具入参解析 env/compose_args，轻校验后透传给命令生成器。
+
+    env 值统一转字符串；非法类型直接报 ValueError（由工具层返回 4xx/错误结果）。
+    """
+    env_raw = args.get("env")
+    env: dict | None = None
+    if env_raw is not None:
+        if not isinstance(env_raw, dict):
+            raise ValueError('env 必须是对象（dict[str,str]），如 {"SYSTEM_TRACE": "true"}')
+        env = {str(k): str(v) for k, v in env_raw.items()} or None
+    args_raw = args.get("compose_args")
+    compose_args: list[str] | None = None
+    if args_raw is not None:
+        if not isinstance(args_raw, list) or not all(isinstance(x, str) for x in args_raw):
+            raise ValueError('compose_args 必须是字符串数组，如 ["--force-recreate"]')
+        compose_args = [str(x) for x in args_raw] or None
+    return env, compose_args
+
+
 _ALL_COMPOSE_SERVICES = "*"
 
 
@@ -623,7 +691,15 @@ def _resolve_service_control_command(
     cmd_key = f"{action}_command"
     explicit = tv.get(cmd_key)
     if explicit:
-        return _env_prefix(env) + str(explicit)
+        body = str(explicit)
+        if not env:
+            return body
+        if _has_top_level_chain(body):
+            # 复合命令（pull && up 等）：内联前缀只作用于第一段，
+            # 改用 export——同一 shell 内对后续所有段生效（含 up 容器创建段）
+            exports = " ".join(f"export {k}={shlex.quote(str(v))};" for k, v in env.items())
+            return f"{exports} {body}"
+        return _env_prefix(env) + body
 
     template = cfg.get("template") or ""
     compose_dir = tv.get("compose_dir") or tv.get("deploy_path") or tv.get("service_dir") or ""
@@ -958,7 +1034,7 @@ def stop_service(args, ctx, db):
 @registry.register(
     name="ops.start_service",
     title="启动服务",
-    description="在指定服务器上启动服务。支持 Docker Compose / PM2 / process_keyword。高危操作，需要人工审批。中文: 启动服务/开启应用.",
+    description="在指定服务器上启动服务。支持 Docker Compose / PM2 / process_keyword。可选 env（dict）按次设置容器创建期变量（如 SYSTEM_TRACE=true）；compose_args 追加 up 参数。高危操作，需要人工审批。中文: 启动服务/开启应用/按次设置trace变量.",
     scopes=["ops:read", "server:read"],
     risk="high",
     category="server_write",
@@ -972,6 +1048,8 @@ def stop_service(args, ctx, db):
             "server": {"type": "string", "description": "服务器名称"},
             "system": {"type": "string", "description": "系统名称"},
             "service": {"type": "string", "description": "服务名称"},
+            "env": _env_tool_schema("SYSTEM_TRACE=true 触发链路 trace 等容器创建期变量"),
+            "compose_args": _compose_args_tool_schema(),
             "confirm_text": {"type": "string", "description": "确认短语: START <server>/<service>"},
         },
         "required": ["server", "system", "service", "confirm_text"],
@@ -983,10 +1061,13 @@ def start_service(args, ctx, db):
     system = args.get("system", "")
     service = args.get("service", "")
     confirm = args.get("confirm_text", "")
+    env, compose_args = _parse_env_tool_args(args)
     expected = f"START {server}/{service}"
     if confirm != expected:
         return {"ok": False, "error": f"confirm_text must be '{expected}'"}
-    result = _execute_service_control(server, system, service, "start", ctx, db)
+    result = _execute_service_control(
+        server, system, service, "start", ctx, db, env=env, compose_args=compose_args,
+    )
     result["ok"] = result.get("success", False)
     return result
 
@@ -998,8 +1079,11 @@ def start_service(args, ctx, db):
         "拉取最新 Docker 镜像并重新部署容器：执行 docker pull + docker compose up -d 重建服务容器。"
         "用于更新服务到新版本、滚动更新、容器重启部署。"
         "Docker Compose: docker compose pull [service] && docker compose up -d --no-deps [service]；"
-        "PM2: pm2 reload <name>。高危操作，需要人工审批。"
-        "keywords: docker pull, 拉镜像, 重新部署, 重新部署容器, 重启容器, 滚动更新, container restart, redeploy, update image."
+        "PM2: pm2 reload <name>。"
+        "可选 env（dict）按次设置容器创建期变量（如 {\"TRANSACTION_TRACE\": \"true\"}，"
+        "复合命令用 export 前缀覆盖整条 pull+up 链）；compose_args 追加 up 参数。"
+        "高危操作，需要人工审批。"
+        "keywords: docker pull, 拉镜像, 重新部署, 重新部署容器, 重启容器, 滚动更新, container restart, redeploy, update image, trace."
     ),
     scopes=["ops:read", "server:read"],
     risk="high",
@@ -1027,6 +1111,8 @@ def start_service(args, ctx, db):
                     "显式写 '*' 才表示作用于整个 compose 项目（不再默认全项目）。"
                 ),
             },
+            "env": _env_tool_schema("TRANSACTION_TRACE=true 触发因子/链路 trace 等容器创建期变量"),
+            "compose_args": _compose_args_tool_schema(),
             "confirm_text": {"type": "string", "description": "确认短语: UPDATE <server>/<service>"},
         },
         "required": ["server", "system", "service", "confirm_text"],
@@ -1039,11 +1125,13 @@ def update_service_runtime(args, ctx, db):
     service = args.get("service", "")
     confirm = args.get("confirm_text", "")
     compose_service = args.get("compose_service", "")
+    env, compose_args = _parse_env_tool_args(args)
     expected = f"UPDATE {server}/{service}"
     if confirm != expected:
         return {"ok": False, "error": f"confirm_text must be '{expected}'"}
     result = _execute_service_control(
-        server, system, service, "update", ctx, db, compose_service=compose_service
+        server, system, service, "update", ctx, db,
+        compose_service=compose_service, env=env, compose_args=compose_args,
     )
     result["ok"] = result.get("success", False)
     return result

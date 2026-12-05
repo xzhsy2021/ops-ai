@@ -84,12 +84,26 @@ GENERATE_REPORT_CMD = r"""export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/
 echo "## 每日安全巡检报告 $(date '+%F %T')"
 echo
 echo "### 1. 今日登录记录 (含密钥登录, 最近25条)"
-echo "--- 成功登录 (USER_START, 已排除 cron) ---"
+echo "--- 成功登录 (USER_START, 已排除 cron; 相同来源已聚合) ---"
 grep -h '^type=USER_START' /var/log/audit/audit.log* 2>/dev/null \
   | grep -v 'terminal=cron' | grep -v 'exe="/usr/sbin/cron"' \
-  | awk 'match($0, /audit\([0-9]+/) { print substr($0, RSTART+6, RLENGTH-6) "\t" $0 }' \
-  | sort -n | cut -f2- | tail -25 \
-  | sed -E 's/.*acct="([^"]+)".*hostname=([^ ]+) .*terminal=([^ ]+).*/  \2 -> \1 (\3)/' \
+  | tail -300 \
+  | awk '{
+      a="?"; h="?"; t="?"
+      if (match($0, /acct="[^"]+"/)) { a=substr($0,RSTART+6,RLENGTH-7) }
+      if (match($0, /hostname=[^ ]+/)) { h=substr($0,RSTART+9,RLENGTH-9) }
+      if (match($0, /terminal=[^ ]+/)) { t=substr($0,RSTART+9,RLENGTH-9) }
+      k=h " -> " a " (" t ")"
+      if (!(k in seen)) { seen[k]=++n; order[n]=k }
+      cnt[k]++
+    }
+    END {
+      for (i=1;i<=n;i++) {
+        k=order[i]
+        if (cnt[k]>1) printf "  %s  (共 %d 次)\n", k, cnt[k]
+        else printf "  %s\n", k
+      }
+    }' \
   | head -25 || echo "  无"
 echo
 echo "--- 失败登录 (最近10条) ---"
@@ -120,7 +134,8 @@ find /usr/local/bin /usr/local/sbin /tmp /var/tmp /dev/shm -maxdepth 2 -type f -
 echo
 echo "### 8. SSH authorized_keys 指纹"
 ssh-keygen -lf /root/.ssh/authorized_keys 2>/dev/null || echo "  无文件"
-echo "  行数: $(wc -l < /root/.ssh/authorized_keys 2>/dev/null || echo 0)"""
+echo "  行数: $(wc -l < /root/.ssh/authorized_keys 2>/dev/null || echo 0)"
+"""
 
 
 def _utcnow() -> datetime:

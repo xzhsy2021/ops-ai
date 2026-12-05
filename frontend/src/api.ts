@@ -510,6 +510,8 @@ export const capabilityTools = {
   }) => api.patch(`/tools/tokens/${encodeURIComponent(id)}`, data),
   revokeToken: (id: string) => api.delete(`/tools/tokens/${encodeURIComponent(id)}`),
   purgeToken: (id: string) => api.delete(`/tools/tokens/${encodeURIComponent(id)}/purge`),
+  // 原地轮换：返回新的明文令牌，旧密钥立即失效（明文不落库，只在响应里出现一次）
+  rotateToken: (id: string) => api.post(`/tools/tokens/${encodeURIComponent(id)}/rotate`),
   batchPurgeTokens: (tokenIds: string[]) => api.post('/tools/tokens/batch-purge', { token_ids: tokenIds }),
   calls: (params?: { limit?: number; offset?: number; tool?: string; status?: string }) => api.get('/tools/calls', { params }),
   plans: (params?: { limit?: number; offset?: number; plan_type?: string; status?: string }) => api.get('/tools/plans', { params }),

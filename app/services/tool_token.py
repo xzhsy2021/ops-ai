@@ -347,6 +347,65 @@ def create_tool_token(
     return {"token": raw, "record": token}
 
 
+def rotate_tool_token(
+    db: Session,
+    *,
+    name: str,
+    owner: str,
+    description: str = "",
+    scopes: Optional[List[str]] = None,
+    allow_write: Optional[bool] = None,
+    allow_prod: bool = False,
+    expires_in_days: Optional[int] = 90,
+) -> Dict[str, Any]:
+    """原地轮换：新密钥替换旧哈希，旧密钥立即失效。
+
+    明文依旧不落库（只存 SHA256），与 `create_tool_token` 的安全模型一致；
+    区别只在记录是复用而不是新建，因此审计链、创建时间、调用日志的
+    token_id 都保持连续。
+    """
+    raw = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    resolved_scopes = list(scopes) if scopes else list(DEFAULT_AI_TOKEN_SCOPES)
+    resolved_allow_write = _resolve_write_flag(resolved_scopes, allow_write)
+    token = ToolToken(
+        name=name.strip() or "tool-token",
+        token_hash=hash_token(raw),
+        token_prefix=raw[:18],
+        owner=owner,
+        description=(description or "").strip()[:500],
+        scopes=resolved_scopes,
+        allow_write=resolved_allow_write,
+        allow_prod=bool(allow_prod),
+        expires_at=_resolve_expires_at(expires_in_days),
+        channel_bindings=[],
+        approver_identities=[],
+        bound_room_ids=[],
+        approver_matrix_ids=[],
+    )
+    db.add(token)
+    db.commit()
+    db.refresh(token)
+    return {"token": raw, "record": token}
+
+
+def rotate_existing_token(
+    db: Session,
+    record: ToolToken,
+    *,
+    expires_in_days: Optional[int] = None,
+) -> Dict[str, Any]:
+    """把已有记录换成一把新密钥，保留 id / owner / scopes / allow_* 。"""
+    raw = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    record.token_hash = hash_token(raw)
+    record.token_prefix = raw[:18]
+    record.last_used_at = None
+    if expires_in_days is not None:
+        record.expires_at = _resolve_expires_at(expires_in_days)
+    db.commit()
+    db.refresh(record)
+    return {"token": raw, "record": record}
+
+
 def get_token_record(db: Session, raw_token: str) -> Optional[ToolToken]:
     if not raw_token:
         return None
@@ -384,6 +443,9 @@ def token_to_dict(token: ToolToken, include_hash: bool = False) -> Dict[str, Any
         "allow_prod": bool(token.allow_prod),
         "status": status,
         "token_prefix": token.token_prefix,
+        # 列表里唯一能展示的东西：明文只在创建/轮换时出现一次，这里只给前缀，
+        # 前端不再自己拼 `${prefix}...`。
+        "masked_value": f"{token.token_prefix or ''}...",
         "created_at": token.created_at.isoformat() if token.created_at else None,
         "expires_at": token.expires_at.isoformat() if token.expires_at else None,
         "last_used_at": token.last_used_at.isoformat() if token.last_used_at else None,

@@ -22,6 +22,7 @@ from app.services.tool_context import ToolContext
 from app.services.tool_token import (
     create_tool_token,
     recommended_tool_token_templates,
+    rotate_existing_token,
     token_to_dict,
     validate_tool_token,
 )
@@ -869,6 +870,41 @@ def create_token(payload: CreateToolTokenPayload, request: Request, db: Session 
     return api_response(data={"token": created["token"], "record": token_to_dict(created["record"])}, message="Token created; copy it now, it will be shown only once")
 
 
+
+
+@tools_router.post("/tokens/{token_id}/rotate")
+def rotate_token(token_id: str, request: Request, db: Session = Depends(get_db)):
+    """原地轮换 Token 密钥。
+
+    明文不落库，新密钥只在本次响应里出现一次；旧密钥立即失效。这让
+    「令牌丢了 / 疑似泄露」的处置从「删除重建 + 重配所有客户端」降级为
+    一次点击，运维中断面小得多。
+    """
+    user = require_auth(request, db)
+    token = db.query(ToolToken).filter(ToolToken.id == token_id).first()
+    if not token:
+        raise HTTPException(status_code=404, detail="Token not found")
+    if not user.get("is_admin") and token.owner != user.get("username"):
+        raise HTTPException(status_code=403, detail="Cannot rotate another user's token")
+    if token.revoked_at:
+        raise HTTPException(status_code=400, detail="Cannot rotate a revoked token; create a new one instead")
+
+    rotated = rotate_existing_token(db, token)
+    serialized = token_to_dict(rotated["record"])
+    audit(
+        "tool.token.rotate",
+        "tool_token",
+        token.name,
+        (
+            f"user={user.get('username')} owner={token.owner} scopes={','.join(token.scopes or [])} "
+            f"allow_write={serialized['allow_write']} allow_prod={serialized['allow_prod']} ROTATE"
+        ),
+    )
+    _bump_capability_version(db)
+    return api_response(
+        data={"token": rotated["token"], "record": serialized},
+        message="Token rotated; copy it now, it will be shown only once",
+    )
 
 
 @tools_router.patch("/tokens/{token_id}")

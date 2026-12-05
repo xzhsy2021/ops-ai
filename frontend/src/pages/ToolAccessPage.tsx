@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { capabilityTools } from '../api'
 import { useAuthStore, useNotificationStore } from '../store'
+import { copyText, downloadText } from '../utils/clipboard'
 import { ROUTES } from '../routes'
 import { ConfirmDialog, RiskConfirmDialog, Skeleton, StatusBadge, PageHeader, FavoriteButton } from '../components/ui'
 import { ToolCatalogPanel } from './tools/ToolCatalogPanel'
@@ -8,7 +9,7 @@ import { ToolAuditTimeline } from './tools/ToolAuditTimeline'
 import { ToolPlaygroundPanel } from './tools/ToolPlaygroundPanel'
 import { ToolOverviewPanel } from './tools/ToolOverviewPanel'
 import { ToolRiskPolicyPanel } from './tools/ToolRiskPolicyPanel'
-import { ToolTokenPanel } from './tools/ToolTokenPanel'
+import { ToolTokenModal, ToolTokenPanel } from './tools/ToolTokenPanel'
 import { TemporaryApprovalPanel } from './tools/TemporaryApprovalPanel'
 import { ExecPolicyPanel, type ExecPolicy } from './tools/ExecPolicyPanel'
 import { McpAccessGuide } from './tools/McpAccessGuide'
@@ -69,6 +70,11 @@ const CAPABILITY_DEFAULTS: Record<string, boolean> = {
 function getData(res: any) {
   return res?.data ?? res
 }
+
+// 新建/轮换后明文只出现一次，写一份到 sessionStorage 兜底：用户手滑刷新
+// 页面（而不是关浏览器）时还能重新看到，超过 5 分钟或关闭标签页即失效。
+const CREDENTIAL_STORAGE_KEY = 'ops.createdToolToken'
+const CREDENTIAL_TTL_MS = 5 * 60 * 1000
 
 function isRiskyTool(tool?: ToolInfo | null) {
   if (!tool) return false
@@ -150,6 +156,8 @@ export default function ToolAccessPage() {
   const [capabilities, setCapabilities] = useState<any>(null)
   const [riskPolicy, setRiskPolicy] = useState<any>(null)
   const [createdToken, setCreatedToken] = useState('')
+  const [createdTokenName, setCreatedTokenName] = useState('')
+  const [showCredentialModal, setShowCredentialModal] = useState(false)
   const [selectedTool, setSelectedTool] = useState<ToolInfo | null>(null)
   const [toolDetail, setToolDetail] = useState<any>(null)
   const [sampleTool, setSampleTool] = useState('ops.describe_capabilities')
@@ -318,6 +326,48 @@ export default function ToolAccessPage() {
     await loadTabData(activeTab)
   }
 
+  const persistCredential = (raw: string) => {
+    if (!raw) return
+    try {
+      window.sessionStorage.setItem(CREDENTIAL_STORAGE_KEY, raw)
+      window.sessionStorage.setItem(`${CREDENTIAL_STORAGE_KEY}.at`, String(Date.now()))
+    } catch {
+      /* 隐私模式下 sessionStorage 不可用，忽略 */
+    }
+  }
+
+  const closeCredentialModal = () => {
+    setShowCredentialModal(false)
+    // 关掉就彻底抹掉明文，避免长时间留在 state / sessionStorage 里
+    setCreatedToken('')
+    setCreatedTokenName('')
+    try {
+      window.sessionStorage.removeItem(CREDENTIAL_STORAGE_KEY)
+      window.sessionStorage.removeItem(`${CREDENTIAL_STORAGE_KEY}.at`)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // 刷新/误关弹窗时的兜底恢复：sessionStorage 里的明文还在（且未过期）就
+  // 把凭据弹窗重新拉起来，否则清掉残留。
+  useEffect(() => {
+    try {
+      const stored = window.sessionStorage.getItem(CREDENTIAL_STORAGE_KEY)
+      const storedAt = Number(window.sessionStorage.getItem(`${CREDENTIAL_STORAGE_KEY}.at`) || 0)
+      if (!stored) return
+      if (!storedAt || Date.now() - storedAt > CREDENTIAL_TTL_MS) {
+        window.sessionStorage.removeItem(CREDENTIAL_STORAGE_KEY)
+        window.sessionStorage.removeItem(`${CREDENTIAL_STORAGE_KEY}.at`)
+        return
+      }
+      setCreatedToken(stored)
+      setShowCredentialModal(true)
+    } catch {
+      /* 隐私模式下 sessionStorage 不可用 */
+    }
+  }, [])
+
   useEffect(() => { loadInitial() }, [])
   useEffect(() => { loadTabData(activeTab) }, [activeTab, callOffset, callPageSize, planOffset, planPageSize])
 
@@ -346,8 +396,9 @@ export default function ToolAccessPage() {
     approver_matrix_ids: Array.isArray(t.approver_matrix_ids) ? t.approver_matrix_ids : [],
     channel_bindings: Array.isArray(t.channel_bindings) ? t.channel_bindings : [],
     approver_identities: Array.isArray(t.approver_identities) ? t.approver_identities : [],
+    owner: t.owner || '',
     key_prefix: t.token_prefix,
-    masked_value: t.token_prefix ? `${t.token_prefix}...` : undefined,
+    masked_value: t.masked_value || (t.token_prefix ? `${t.token_prefix}...` : undefined),
   })), [tokens])
 
   const sampleToolInfo = useMemo(() => tools.find((t) => t.name === sampleTool) || null, [tools, sampleTool])
@@ -749,9 +800,9 @@ export default function ToolAccessPage() {
             tokens={mappedTokens}
             loading={loading}
             canDelete={isAdmin}
+            isAdmin={isAdmin}
             tokenTemplates={tokenTemplates}
             onGenerate={async (data) => {
-              setCreatedToken('')
               const res = await capabilityTools.createToken({
                 name: data.name,
                 description: data.description,
@@ -761,7 +812,15 @@ export default function ToolAccessPage() {
                 expires_in_days: data.expires_in_days,
               })
               const d = getData(res)
-              setCreatedToken(d.token || '')
+              const raw = d?.token || ''
+              // 先弹凭据弹窗再刷新列表：refreshAll 要等两个请求回来，若放在前面
+              // 用户会先看到「已创建」的提示、几秒后才看到明文，容易直接关掉。
+              setCreatedTokenName(data.name)
+              setCreatedToken(raw)
+              setShowCredentialModal(Boolean(raw))
+              if (raw) {
+                persistCredential(raw)
+              }
               capabilityTools.clearCache()
               notify({ type: 'success', text: 'Token 已创建，请立即复制保存' })
               await refreshAll()
@@ -772,6 +831,19 @@ export default function ToolAccessPage() {
               })
               capabilityTools.clearCache()
               notify({ type: 'success', text: 'Token 权限已更新' })
+              await refreshAll()
+            }}
+            onRotate={async (tokenId) => {
+              const res = await capabilityTools.rotateToken(tokenId)
+              const d = getData(res)
+              const raw = d?.token || ''
+              const token = tokens.find((t: any) => t.id === tokenId)
+              setCreatedTokenName(token?.name || tokenId)
+              setCreatedToken(raw)
+              setShowCredentialModal(Boolean(raw))
+              if (raw) persistCredential(raw)
+              capabilityTools.clearCache()
+              notify({ type: 'success', text: 'Token 已轮换，旧密钥立即失效' })
               await refreshAll()
             }}
             onRevoke={(tokenId) => {
@@ -794,11 +866,53 @@ export default function ToolAccessPage() {
               return getData(res)
             }}
           />
-          {createdToken && (
-            <div className="alert alert-warning" style={{ marginTop: 12 }}>
-              <strong>请立即复制新令牌：</strong><code>{createdToken}</code>
-              <button className="btn btn-subtle" style={{ marginLeft: 8 }} onClick={() => void navigator.clipboard?.writeText(createdToken)}>复制</button>
-            </div>
+          {showCredentialModal && createdToken && (
+            <ToolTokenModal label="新 Token 凭据" onClose={closeCredentialModal}>
+              <div className="card-header">
+                <div>
+                  <h2>请立即保存这个 Token</h2>
+                  <span>
+                    「{createdTokenName || 'Token'}」的完整密钥<strong>只会显示这一次</strong>，关闭后无法再查看。
+                    服务器只保存哈希值，我们也没法帮你找回。
+                  </span>
+                </div>
+              </div>
+              <div className="alert alert-warning">
+                立即复制并保存到密码管理器 / 凭据库，再把这个窗口关掉。
+              </div>
+              <div className="field-item">
+                <label>Token 密钥</label>
+                <textarea
+                  readOnly
+                  rows={3}
+                  value={createdToken}
+                  onFocus={(event) => event.currentTarget.select()}
+                  style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 12.5, wordBreak: 'break-all' }}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                <button
+                  className="btn btn-subtle"
+                  onClick={() => {
+                    downloadText(`${createdTokenName || 'tool-token'}.txt`, `${createdTokenName || 'tool-token'}\n${createdToken}\n`)
+                    notify({ type: 'success', text: '已下载令牌文件' })
+                  }}
+                >
+                  下载为 .txt
+                </button>
+                <button
+                  className="btn btn-subtle"
+                  onClick={async () => {
+                    const ok = await copyText(createdToken)
+                    if (ok) notify({ type: 'success', text: '已复制到剪贴板' })
+                    else notify({ type: 'error', text: '复制失败：当前页面不是 HTTPS，请手动选中文本复制或下载文件' })
+                  }}
+                >
+                  复制
+                </button>
+                <button className="btn btn-primary" onClick={closeCredentialModal}>我已保存，关闭</button>
+              </div>
+            </ToolTokenModal>
           )}
         </section>
       )}

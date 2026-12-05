@@ -71,6 +71,7 @@ def test_tool_token_modals_escape_backdrop_filter_compositing_context():
 
     assert "createPortal" in panel
     assert "document.body" in panel
+    # 面板内为「新建」「编辑」两个弹窗；凭据弹窗在 ToolAccessPage 中
     assert panel.count("<ToolTokenModal") == 2
     assert "tool-token-modal-dialog" in panel
     modal_css = css.split(".tool-token-modal-dialog", 1)[1].split("}", 1)[0]

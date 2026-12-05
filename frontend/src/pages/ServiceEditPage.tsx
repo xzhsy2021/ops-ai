@@ -7,6 +7,8 @@ import KeyValueEditor from '../components/KeyValueEditor'
 const TEMPLATE_LABELS: Record<string, string> = {
   generic_backend_direct: '后端 Direct',
   generic_frontend: '前端',
+  docker_compose: 'Docker Compose（容器编排）',
+  crypto_docker_compose: 'Docker Compose（量化容器）',
   dovo_bluegreen_update: 'Dovo 蓝绿',
 }
 

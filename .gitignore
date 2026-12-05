@@ -98,3 +98,28 @@ docs/servers_inventory.local.md
 # MCP Bearer、matrix 账户密码、mihomo API secret）以及生产源码副本，
 # 严禁进入公开仓库。如需入库请先做脱敏改造。
 /fnos-migration/
+# ── 2026-12-05 清理补漏：本地一次性产物 / 凭证 / 打包残留 ──
+# 根目录一次性探针与临时脚本（_tmp_*.sh、_cap.py、_q.sql、.tmp_shape.py 等）
+/_*
+/.tmp_*
+# 本机打/回的补丁（patch-*.patch）
+/*.patch
+# 环境变量备份（.env.bak-*、.env.pre-*），含明文密钥
+/.env.bak-*
+/.env.pre-*
+# 一次性安全/巡检报告：含泄露 PAT、服务器 IP 与端口清单，不入公开仓库
+/security-report-*.md
+/remediation-runbook-*.md
+/openclaw-inspection-gap-analysis-*.md
+/inspection-fix-report-*.md
+/*误报修复*.md
+/*告警链路部署说明*.md
+/*开发确认单*.md
+# NAS 迁移期一次性 shell 脚本与 SQL（除 README 外整目录）
+/_mig/
+# 本地 CPython 发行版（venv 用外部解释器，不需要入库；含 169M 二进制）
+/Python/
+# DSH/OPS 运维会话的一次性探针与作业快照
+/.dsh-ops/
+# 本地私钥与探测脚本
+/.keys/

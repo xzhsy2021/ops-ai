@@ -59,6 +59,14 @@
 - tool_plans
 - tool_plan_events
 
+> **旧链路残留行（2026-09-24 补充）**：`ops.create_deploy_plan`（L4 已禁用）写入的单条发布计划
+> 没有"拒绝"入口——`ops.approval.reject_plan` 只认 `execution_plans`。现在拿到 `tool_plans` 的
+> id 调用它，会明确回报「该 id 属于旧链路的发布计划（tool_plans），不是审批执行计划，无法 reject」
+> 并附 legacy_plan 摘要，不再只回"执行计划不存在"。
+> 这类 `ready` 且从未确认/执行的残留行，若未到 `min_keep_days`（本接口够不着），可由管理员直接
+> 删除该行：先导出 JSON 备份，再删 `tool_plans` 行与其 `tool_plan_events`。实例：
+> `5cbaf33057974597a3fa0a65e2d7ddf9`（deploy/ready，0 事件，2026-09-11 建）已按此清理。
+
 ## 安全规则
 
 1. `running`、`pending`、`queued` 发布不会被清理。

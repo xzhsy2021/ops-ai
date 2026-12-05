@@ -56,6 +56,18 @@ def _record_package_usage(ctx: StepContext, package_name: str, usage_type: str =
 _VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def _env_prefix(env: Any) -> str:
+    """将环境变量 dict 渲染为 shell 命令前缀，如 'SYSTEM_TRACE=true '。
+
+    与 tool_adapters.server_tools._env_prefix 同口径（trace 启动等场景）：
+    仅接受 dict[str, Any]；空 dict / 非 dict 返回空串（不设置任何变量，
+    即"默认不带该变量"语义）。值经 shlex 引号包裹，防御值内空格。
+    """
+    if not isinstance(env, dict) or not env:
+        return ""
+    return " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env.items()) + " "
+
+
 def _first_non_empty(*values: Any, default: str = "") -> str:
     for value in values:
         if value is not None and value != "":
@@ -518,7 +530,12 @@ class WebScriptUpdateStep(Step):
 
 
 class DockerComposeUpdateStep(Step):
-    """Docker Compose deployment: pull latest images from registry, restart containers, check status."""
+    """Docker Compose deployment: pull latest images from registry, restart containers, check status.
+
+    支持 env（dict[str,str]，step config 或部署变量）：渲染为 pull/up 命令的
+    环境变量前缀（如 TRANSACTION_TRACE=true），用于按次控制容器创建期变量
+    （trace 开关等）。不传该变量即为默认（不设置），与"默认不带即 false"口径一致。
+    """
     step_type = "docker_compose_update"
 
     async def run(self, ctx: StepContext, config: Dict[str, Any]):
@@ -529,6 +546,8 @@ class DockerComposeUpdateStep(Step):
         compose_file = _first_non_empty(config.get("compose_file"), ctx.variables.get("compose_file"), default="docker-compose.yml")
         env_file = _first_non_empty(config.get("env_file"), ctx.variables.get("env_file"))
         ef_arg = f"--env-file {_shell_quote(env_file)} " if env_file else ""
+        env = config.get("env") if config.get("env") is not None else ctx.variables.get("env")
+        env_prefix = _env_prefix(env)
         timeout = int(config.get("timeout", 600))
 
         ctx.log("info", f"Docker Compose 发布: {compose_dir}", "docker_compose_update")
@@ -542,7 +561,7 @@ class DockerComposeUpdateStep(Step):
         # 拉取最新镜像
         await _run_required(
             ctx,
-            f"cd {_shell_quote(compose_dir)} && docker compose {ef_arg}-f {_shell_quote(compose_file)} pull 2>&1",
+            f"cd {_shell_quote(compose_dir)} && {env_prefix}docker compose {ef_arg}-f {_shell_quote(compose_file)} pull 2>&1",
             "拉取最新镜像",
             timeout=timeout,
         )
@@ -550,7 +569,7 @@ class DockerComposeUpdateStep(Step):
         # 启动/重启容器
         await _run_required(
             ctx,
-            f"cd {_shell_quote(compose_dir)} && docker compose {ef_arg}-f {_shell_quote(compose_file)} up -d --remove-orphans 2>&1",
+            f"cd {_shell_quote(compose_dir)} && {env_prefix}docker compose {ef_arg}-f {_shell_quote(compose_file)} up -d --remove-orphans 2>&1",
             "启动容器",
             timeout=timeout,
         )

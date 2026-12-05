@@ -30,7 +30,7 @@ import os
 import threading
 import time
 import weakref
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -176,6 +176,7 @@ class MatrixE2eeSession:
         self._client: Any = None
         self._build_lock = threading.Lock()
         self._last_sync_ts = 0.0
+        self._keys_checked = False
 
     # ── 构建 ──
 
@@ -271,6 +272,73 @@ class MatrixE2eeSession:
             )
             return client
 
+    async def ensure_device_keys_published(self) -> Dict[str, Any]:
+        """确保本设备的 device keys 真的发布在服务端（自愈）。
+
+        背景（线上实测）：服务端可能因设备/会话被清理而丢掉本设备的 device keys，
+        但本地 crypto store 仍记着 account.shared=True —— nio 据此拒绝再上传
+        （keys_upload 抛 LocalProtocolError: No key upload needed）。此后本设备对
+        其他客户端完全不可见：没人会为它加密 room key，加密房间的新消息与附件
+        一律解不开（用户只看到「未找到媒体事件」/「未找到附件」）。
+
+        做法：查一次 /keys/query 比对本地 curve25519 身份密钥；服务端缺失或不一致
+        时复位 shared 标记并重新上传（含一次性密钥）。全程尽力而为，失败不抛异常。
+        """
+        client = await self.get_client()
+        try:
+            identity = dict(client.olm.account.identity_keys)
+        except Exception:  # crypto store 未就绪
+            return {"checked": False, "republished": False}
+        local_key = str(identity.get("curve25519") or "")
+        if not local_key or not self.user_id:
+            return {"checked": False, "republished": False}
+        url = f"{self.homeserver_url}/_matrix/client/v3/keys/query"
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        try:
+            async with httpx.AsyncClient(timeout=self.http_timeout) as http:
+                resp = await http.post(url, headers=headers, json={"device_keys": {self.user_id: []}})
+                data = resp.json() if resp.status_code < 400 else {}
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug("Matrix E2EE device key check skipped: %s", exc)
+            return {"checked": False, "republished": False}
+        devices = ((data or {}).get("device_keys") or {}).get(self.user_id) or {}
+        published = str(
+            ((devices.get(self.device_id) or {}).get("keys") or {}).get(
+                f"curve25519:{self.device_id}"
+            )
+            or ""
+        )
+        if published == local_key:
+            return {"checked": True, "republished": False}
+        logger.warning(
+            "Matrix E2EE device keys drift: %s/%s server=%s local=%s；重新发布设备密钥",
+            self.user_id,
+            self.device_id,
+            published[:8] or "<missing>",
+            local_key[:8],
+        )
+        try:
+            account = client.olm.account
+            account.shared = False
+            try:
+                client.store.save_account(account)
+            except Exception:  # 保存失败不阻断上传
+                logger.debug("Matrix E2EE save_account failed", exc_info=True)
+            upload = await client.keys_upload()
+            if isinstance(upload, nio.KeysUploadError):
+                logger.warning(
+                    "Matrix E2EE device keys re-publish failed: %s",
+                    getattr(upload, "message", "") or upload,
+                )
+                return {"checked": True, "republished": False}
+            logger.info(
+                "Matrix E2EE device keys re-published for %s/%s", self.user_id, self.device_id
+            )
+            return {"checked": True, "republished": True}
+        except Exception as exc:
+            logger.warning("Matrix E2EE device keys re-publish error: %s", exc)
+            return {"checked": True, "republished": False}
+
     # ── 同步 ──
 
     async def ensure_synced(self, *, force: bool = False) -> None:
@@ -280,6 +348,10 @@ class MatrixE2eeSession:
         之后一律增量 —— 账号房间较多时全量同步可达数十秒，必须避免。
         """
         client = await self.get_client()
+        if not self._keys_checked:
+            # 每个会话只自检一次：服务端丢了本设备密钥时，本设备会对所有客户端"隐身"
+            self._keys_checked = True
+            await self.ensure_device_keys_published()
         now = time.monotonic()
         if not force and self._last_sync_ts and now - self._last_sync_ts < SYNC_DEBOUNCE_SECONDS:
             return
@@ -337,6 +409,56 @@ class MatrixE2eeSession:
                 "Megolm 解密结果缺少明文内容", reason="decrypt_failed"
             )
         return source
+
+    async def request_missing_room_keys(
+        self, raw_events: List[Dict[str, Any]], room_id: str
+    ) -> int:
+        """对「缺 Megolm 会话」的加密事件主动索要房间密钥（m.room_key_request）。
+
+        背景：其他成员设备分发 Megolm 会话时，可能因本设备未验证、或分发当时
+        设备列表里没有本设备而漏发（典型场景：对方换了新设备）。此前 OPS 侧只
+        把这类失败降级为 debug 并跳过，表现为附件在媒体筛选中「消失」。
+        这里按 (sender_key, session_id) 去重后向发送设备索要密钥，并做一次增量
+        sync 收下回包（m.forwarded_room_key）。返回成功发出的请求数。
+
+        能否拿到密钥取决于对方设备是否愿意对未验证设备补发，这里只做尽力而为：
+        任何失败都不抛出，主流程按原样继续。
+        """
+        client = await self.get_client()
+        pending: Dict[Tuple[str, str], Any] = {}
+        for raw in raw_events or []:
+            try:
+                megolm = nio.MegolmEvent.from_dict({**raw, "room_id": room_id})
+            except Exception:  # 事件体不完整：跳过
+                continue
+            if not isinstance(megolm, nio.MegolmEvent):
+                continue
+            key = (getattr(megolm, "sender_key", ""), getattr(megolm, "session_id", ""))
+            if not key[0] or not key[1] or key in pending:
+                continue
+            pending[key] = megolm
+        if not pending:
+            return 0
+        sent = 0
+        for megolm in pending.values():
+            try:
+                await client.request_room_key(megolm)
+                sent += 1
+            except Exception as exc:  # 已索要过 / 网络失败都不影响主流程
+                logger.debug(
+                    "Matrix E2EE room key request skipped for session %s: %s",
+                    str(getattr(megolm, "session_id", ""))[:12],
+                    exc,
+                )
+        if sent:
+            logger.info(
+                "Matrix E2EE requested %d missing room key(s) in %s", sent, room_id
+            )
+            try:
+                await self.ensure_synced(force=True)
+            except MatrixE2eeError as exc:
+                logger.debug("Matrix E2EE post-key-request sync skipped: %s", exc)
+        return sent
 
     async def decrypt_media_payload(self, ciphertext: bytes, file_dict: Dict[str, Any]) -> bytes:
         """按 Matrix 加密附件规范（AES-CTR + SHA256 校验）解密媒体字节。"""
@@ -482,6 +604,15 @@ async def build_room_event_decryptor(
         except MatrixE2eeError as exc:
             logger.debug("Matrix E2EE pre-decrypt sync skipped: %s", exc)
         return await session.decrypt_room_event(raw_event, room_id)
+
+    async def _repair_missing_keys(failed_events: List[Dict[str, Any]]) -> int:
+        """批量索要缺失的 room key（挂到解密器上，供筛选层重试前调用）。"""
+        session = await get_e2ee_session(homeserver_url=homeserver_url, access_token=access_token)
+        return await session.request_missing_room_keys(failed_events, room_id)
+
+    # 筛选层（matrix_client.list_media_events_async）据此做「索要密钥 + 重试」，
+    # 解密器仍保持 Callable 契约，老调用方不受影响。
+    _decrypt.repair_missing_keys = _repair_missing_keys  # type: ignore[attr-defined]
 
     return _decrypt
 

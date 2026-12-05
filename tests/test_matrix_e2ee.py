@@ -15,6 +15,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
+import nio
 import pytest
 from fastapi import HTTPException
 
@@ -361,6 +362,249 @@ def test_list_media_events_async_filters_apply_to_decrypted():
         )
     )
     assert [e.event_id for e in events_all] == ["$enc1"]
+
+
+def test_list_media_events_async_requests_missing_keys_then_retries():
+    """缺 room key 的加密事件：先索要密钥（repair_missing_keys）再重跑筛选。"""
+    client = MatrixClient(homeserver_url="https://hs.example", access_token="tok")
+    state = {"repaired": 0, "failed": None}
+
+    async def decryptor(raw_event):
+        if not state["repaired"]:
+            raise MatrixE2eeError("no session found", reason="unknown_session")
+        return _decrypted_inner(
+            event_id=raw_event["event_id"], ts_ms=int(time.time() * 1000) - 30_000
+        )
+
+    async def repair(failed_events):
+        state["failed"] = [e["event_id"] for e in failed_events]
+        state["repaired"] += 1
+        return 1
+
+    decryptor.repair_missing_keys = repair
+    client.fetch_room_messages = lambda room_id, limit=50: [_encrypted_wrapper("$enc1")]
+
+    events = asyncio.run(
+        client.list_media_events_async("!r:x", event_decryptor=decryptor, limit=10)
+    )
+    assert state["repaired"] == 1, "缺密钥必须触发一次补拉"
+    assert state["failed"] == ["$enc1"], "只对解密失败的事件索要密钥"
+    # 重跑后事件被收下（首轮失败 → 补拉 → 第二轮成功）
+    assert [e.event_id for e in events] == ["$enc1"]
+    assert events[0].encrypted is True
+
+
+def test_list_media_events_async_repair_failure_keeps_first_pass_results():
+    """补拉密钥本身失败时，不吞掉首轮已解密成功的事件。"""
+    client = MatrixClient(homeserver_url="https://hs.example", access_token="tok")
+
+    async def bad_decryptor(raw_event):
+        raise MatrixE2eeError("no session found", reason="unknown_session")
+
+    async def repair(_failed_events):
+        raise RuntimeError("key request transport down")
+
+    bad_decryptor.repair_missing_keys = repair
+    client.fetch_room_messages = lambda room_id, limit=50: [
+        _encrypted_wrapper("$enc1"),
+        {
+            "type": "m.room.message",
+            "event_id": "$plain",
+            "sender": "@alice:example.org",
+            "origin_server_ts": int(time.time() * 1000) - 30_000,
+            "content": {"msgtype": "m.file", "body": "plain.tar.gz", "url": "mxc://hs/plain"},
+        },
+    ]
+    events = asyncio.run(
+        client.list_media_events_async("!r:x", event_decryptor=bad_decryptor, limit=10)
+    )
+    assert [e.event_id for e in events] == ["$plain"]
+
+
+def test_request_missing_room_keys_dedupes_by_session_and_syncs():
+    """同一 (sender_key, session_id) 只索要一次，索要后强制增量 sync 收密钥。"""
+    sent, synced = [], []
+
+    class FakeOlmClient:
+        async def request_room_key(self, event):
+            sent.append((event.sender_key, event.session_id, event.device_id))
+            return SimpleNamespace()
+
+    session = object.__new__(MatrixE2eeSession)
+    session._client = FakeOlmClient()
+
+    async def fake_ensure_synced(*, force=False):
+        synced.append(force)
+
+    session.ensure_synced = fake_ensure_synced
+
+    # 两个事件同会话：只发一次请求
+    n = asyncio.run(
+        session.request_missing_room_keys(
+            [_encrypted_wrapper("$enc1"), _encrypted_wrapper("$enc2")], "!r:x"
+        )
+    )
+    assert n == 1
+    assert sent == [("curve25519key", "session-1", "DEV")]
+    assert synced == [True]
+
+    # 无法解析/无会话信息的事件不触发请求
+    assert asyncio.run(session.request_missing_room_keys([{"type": "m.room.encrypted"}], "!r:x")) == 0
+
+
+def test_request_missing_room_keys_swallows_request_errors():
+    """已索要过（nio 抛 LocalProtocolError）等异常不得冒泡到调用方。"""
+    class FakeOlmClient:
+        async def request_room_key(self, event):
+            raise RuntimeError("A key sharing request is already sent out for this session id")
+
+    session = object.__new__(MatrixE2eeSession)
+    session._client = FakeOlmClient()
+
+    async def fake_ensure_synced(*, force=False):
+        raise AssertionError("无成功请求时不应触发 sync")
+
+    session.ensure_synced = fake_ensure_synced
+    assert asyncio.run(session.request_missing_room_keys([_encrypted_wrapper("$enc1")], "!r:x")) == 0
+
+
+# ── 设备密钥自检（服务端丢失 → 重新发布）──
+
+class _FakeKeysClient:
+    """最小 nio 客户端替身：只覆盖设备密钥自检用到的表面。"""
+
+    def __init__(self, local_key="LOCALKEY", upload_error=False):
+        self.olm = SimpleNamespace(
+            account=SimpleNamespace(identity_keys={"curve25519": local_key}, shared=True)
+        )
+        self.store = SimpleNamespace(save_account=lambda account: None)
+        self.uploaded = 0
+        self._upload_error = upload_error
+
+    async def keys_upload(self):
+        self.uploaded += 1
+        if self._upload_error:
+            return nio.KeysUploadError("boom")
+        self.olm.account.shared = True
+        return SimpleNamespace()
+
+
+def _keys_session(local_key="LOCALKEY", device_id="DEV", user_id="@bot:example.org", upload_error=False):
+    session = object.__new__(MatrixE2eeSession)
+    session.homeserver_url = "https://hs.example"
+    session.access_token = "tok"
+    session.user_id = user_id
+    session.device_id = device_id
+    session.store_path = "/tmp/unused"
+    session.sync_timeout_ms = 10
+    session.http_timeout = 5.0
+    session._last_sync_ts = 0.0
+    session._keys_checked = False
+    session._client = _FakeKeysClient(local_key, upload_error)
+    return session
+
+
+def _patch_keys_query(monkeypatch, payload, status=200, recorded=None):
+    class FakeAsyncHttp:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            if recorded is not None:
+                recorded.append({"url": url, "json": json})
+            return SimpleNamespace(status_code=status, json=lambda: payload)
+
+    monkeypatch.setattr(matrix_e2ee.httpx, "AsyncClient", FakeAsyncHttp)
+
+
+def test_ensure_device_keys_published_republishes_when_server_lost_them(monkeypatch):
+    """服务端丢失本设备 device keys（线上实测）时必须自动重新发布。"""
+    payload = {"device_keys": {"@bot:example.org": {"OTHER": {"keys": {"curve25519:OTHER": "x"}}}}}
+    recorded = []
+    _patch_keys_query(monkeypatch, payload, recorded=recorded)
+    session = _keys_session(local_key="LOCALKEY")
+
+    result = asyncio.run(session.ensure_device_keys_published())
+
+    assert result == {"checked": True, "republished": True}
+    assert session._client.uploaded == 1
+    assert session._client.olm.account.shared is True
+    assert recorded[0]["json"] == {"device_keys": {"@bot:example.org": []}}
+
+
+def test_ensure_device_keys_published_is_noop_when_key_matches(monkeypatch):
+    payload = {"device_keys": {"@bot:example.org": {"DEV": {"keys": {"curve25519:DEV": "LOCALKEY"}}}}}
+    _patch_keys_query(monkeypatch, payload)
+    session = _keys_session(local_key="LOCALKEY", device_id="DEV")
+
+    assert asyncio.run(session.ensure_device_keys_published()) == {
+        "checked": True,
+        "republished": False,
+    }
+    assert session._client.uploaded == 0, "已发布时不得重复上传"
+
+
+def test_ensure_device_keys_published_survives_transport_error(monkeypatch):
+    class BoomHttp:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            raise matrix_e2ee.httpx.HTTPError("network down")
+
+    monkeypatch.setattr(matrix_e2ee.httpx, "AsyncClient", BoomHttp)
+    session = _keys_session()
+
+    assert asyncio.run(session.ensure_device_keys_published()) == {
+        "checked": False,
+        "republished": False,
+    }
+    assert session._client.uploaded == 0
+
+
+def test_ensure_device_keys_published_reports_upload_error(monkeypatch):
+    payload = {"device_keys": {"@bot:example.org": {}}}
+    _patch_keys_query(monkeypatch, payload)
+    session = _keys_session(upload_error=True)
+
+    assert asyncio.run(session.ensure_device_keys_published()) == {
+        "checked": True,
+        "republished": False,
+    }
+
+
+def test_ensure_synced_runs_device_key_check_once_per_session(monkeypatch):
+    """自检每个会话只跑一次（避免每次解密都多一次 keys/query 往返）。"""
+    session = _keys_session()
+    calls = []
+
+    async def fake_check():
+        calls.append(1)
+        return {"checked": True}
+
+    session.ensure_device_keys_published = fake_check
+
+    async def boom_sync(timeout=0, full_state=False):
+        raise RuntimeError("offline")
+
+    session._client.sync = boom_sync
+    with pytest.raises(MatrixE2eeError):
+        asyncio.run(session.ensure_synced())
+    with pytest.raises(MatrixE2eeError):
+        asyncio.run(session.ensure_synced())
+    assert calls == [1]
 
 
 def test_find_latest_media_event_async_fallback_without_decryptor():

@@ -53,6 +53,10 @@ MATRIX_HTTP_TIMEOUT = float(os.getenv("MATRIX_HTTP_TIMEOUT", "30"))
 MATRIX_MEDIA_MSGTYPES = [
     x.strip() for x in os.getenv("MATRIX_MEDIA_MSGTYPES", "m.file,m.image,m.video,m.audio").split(",") if x.strip()
 ]
+# 抓取房间事件的条数上限（Matrix /messages 单次上限 200）：
+# pull/deploy 走这个值，scan 仍用调用方 limit（默认 50）。之前 pull 硬编码 100，
+# 导致窗口内事件超过 100 条时「scan 看得到、pull 报未找到」。
+MATRIX_MEDIA_FETCH_LIMIT = min(200, max(1, int(os.getenv("MATRIX_MEDIA_FETCH_LIMIT", "200") or "200")))
 
 # ── Matrix E2EE（加密房间 / 加密媒体解密）──
 # 接入 Matrix E2EE SDK：matrix-nio[e2e]（vodozemac 加密后端）。

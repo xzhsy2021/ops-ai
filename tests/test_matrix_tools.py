@@ -472,6 +472,40 @@ def test_pull_attachment_encrypted_event_via_async_decryptor(monkeypatch, db):
     assert calls["filename"] == "secret.tar.gz"
 
 
+def test_pull_attachment_uses_configured_fetch_limit(monkeypatch, db):
+    """回归：pull 曾硬编码 limit=100，窗口内事件超过 100 条时会出现
+    「scan 能列出、pull 报未找到媒体事件」的不一致（线上实测序号 133 的附件）。"""
+    from app.core.config import MATRIX_MEDIA_FETCH_LIMIT
+    import app.services.tool_adapters.matrix_tools as mt
+
+    seen = {}
+
+    class FakeAsyncClient:
+        configured = True
+        media_msgtypes = ["m.file", "m.image"]
+
+        async def find_latest_media_event_async(self, room_id, *, sender="", minutes=None,
+                                                filename_hint="", limit=50, event_decryptor=None):
+            seen["limit"] = limit
+            return _media_event()
+
+    monkeypatch.setattr(mt, "_matrix_client", lambda args=None: FakeAsyncClient())
+    monkeypatch.setattr(mt, "_try_build_decryptor", lambda room_id: None)
+
+    async def fake_pull_media_bytes(client, event, **conn):
+        return b"PKG-BYTES", "crypto-frontend.tar.gz"
+
+    monkeypatch.setattr(mt, "pull_media_bytes", fake_pull_media_bytes)
+    _patch_save_package(monkeypatch, mt)
+
+    from app.services.tool_adapters.matrix_tools import pull_attachment
+
+    pull_attachment({"room_id": "!room:example.org", "sender": "@alice:example.org"}, _ctx(), db)
+    assert seen["limit"] == MATRIX_MEDIA_FETCH_LIMIT
+    # Matrix /messages 单次上限 200；必须大于旧的硬编码 100，否则回归复发
+    assert seen["limit"] > 100
+
+
 # ── deploy_from_matrix ──
 
 def test_deploy_from_matrix_happy_path(monkeypatch, db):

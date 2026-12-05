@@ -217,6 +217,7 @@ class MatrixClient:
         cutoff_ts = int(time.time() * 1000) - max(0, int(window_minutes)) * 60_000
         chunk = self.fetch_room_messages(room_id, limit=limit)
         results: List[MatrixMediaEvent] = []
+        failed_raw: List[Dict[str, Any]] = []
 
         def _collect(candidate: Dict[str, Any]) -> None:
             """对（明文或已解密的）事件套用与 list_media_events 一致的过滤。"""
@@ -233,26 +234,48 @@ class MatrixClient:
                 return
             results.append(media)
 
-        for ev in chunk:
-            ev_type = ev.get("type") or ""
-            if ev_type != "m.room.message" and ev_type != "m.room.encrypted":
-                continue
-            if ev_type == "m.room.encrypted":
-                if event_decryptor is None:
+        async def _run_pass() -> None:
+            for ev in chunk:
+                ev_type = ev.get("type") or ""
+                if ev_type != "m.room.message" and ev_type != "m.room.encrypted":
                     continue
-                try:
-                    decrypted = await event_decryptor(ev)
-                except Exception as exc:  # 单事件解密失败不阻断整批筛选
-                    # 历史事件缺 room key 属常态（密钥不补发），降级为 debug 防刷屏
-                    logger.debug(
-                        "Matrix E2EE decrypt failed for event %s in %s: %s",
-                        ev.get("event_id"), room_id, exc,
-                    )
+                if ev_type == "m.room.encrypted":
+                    if event_decryptor is None:
+                        continue
+                    try:
+                        decrypted = await event_decryptor(ev)
+                    except Exception as exc:  # 单事件解密失败不阻断整批筛选
+                        logger.debug(
+                            "Matrix E2EE decrypt failed for event %s in %s: %s",
+                            ev.get("event_id"), room_id, exc,
+                        )
+                        failed_raw.append(ev)
+                        continue
+                    if isinstance(decrypted, dict):
+                        _collect(decrypted)
                     continue
-                if isinstance(decrypted, dict):
-                    _collect(decrypted)
-                continue
-            _collect(ev)
+                _collect(ev)
+
+        await _run_pass()
+
+        # 缺 room key 的加密事件：向发送设备索要一次密钥（m.room_key_request）后
+        # 重跑筛选。对方换设备 / 未验证导致漏发的密钥，若不主动索要就永远拿不到，
+        # 表现为媒体事件"看不见"（scan 与 pull 同时漏，用户只看到"未找到附件"）。
+        repair = (
+            getattr(event_decryptor, "repair_missing_keys", None)
+            if event_decryptor is not None
+            else None
+        )
+        if failed_raw and callable(repair):
+            try:
+                await repair(list(failed_raw))
+            except Exception as exc:  # 索要失败：按首轮结果返回
+                logger.debug("Matrix E2EE key repair skipped: %s", exc)
+            else:
+                results.clear()
+                failed_raw.clear()
+                await _run_pass()
+
         results.sort(key=lambda e: e.origin_server_ts, reverse=True)
         return results
 

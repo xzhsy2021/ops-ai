@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from app.api.helpers import api_response, audit
 from app.core.auth_v2 import require_auth, require_deploy_for_env
+from app.core.config import MATRIX_MEDIA_FETCH_LIMIT
 from app.db import get_db
 from app.services.matrix_client import (
     MATRIX_MEDIA_WINDOW_MINUTES,
@@ -264,7 +265,7 @@ async def matrix_deploy_core(user: Dict[str, Any], data: Dict[str, Any], db: Ses
                 sender=sender,
                 minutes=minutes,
                 filename_hint=filename_hint,
-                limit=200,
+                limit=MATRIX_MEDIA_FETCH_LIMIT,
                 event_decryptor=decryptor,
             )
         else:
@@ -273,7 +274,7 @@ async def matrix_deploy_core(user: Dict[str, Any], data: Dict[str, Any], db: Ses
                 sender=sender,
                 minutes=minutes,
                 filename_hint=filename_hint,
-                limit=200,
+                limit=MATRIX_MEDIA_FETCH_LIMIT,
             )
     except MatrixClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -281,7 +282,7 @@ async def matrix_deploy_core(user: Dict[str, Any], data: Dict[str, Any], db: Ses
         # 没找到：附带 debug 信息返回，便于 Agent 提示用户
         try:
             debug_info = client.debug_recent_events(
-                room_id, sender=sender, minutes=minutes, limit=200
+                room_id, sender=sender, minutes=minutes, limit=MATRIX_MEDIA_FETCH_LIMIT
             )
         except MatrixClientError:
             debug_info = None

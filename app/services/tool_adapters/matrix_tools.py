@@ -22,6 +22,7 @@ from typing import Any, Dict, List
 
 from fastapi import HTTPException
 
+from app.core.config import MATRIX_MEDIA_FETCH_LIMIT
 from app.services.tool_registry import registry
 from app.services.matrix_client import (
     MATRIX_MEDIA_WINDOW_MINUTES,
@@ -378,7 +379,9 @@ def pull_matrix_attachment_core(
                     sender=sender,
                     minutes=minutes,
                     filename_hint=filename_hint,
-                    limit=100,
+                    # 与 app/api/matrix.py 路径一致：过去硬编码 100，会让窗口内
+                    # 超过 100 条事件时 scan 看得到、pull 报「未找到媒体事件」。
+                    limit=MATRIX_MEDIA_FETCH_LIMIT,
                     event_decryptor=decryptor,
                 )
             )
@@ -388,7 +391,7 @@ def pull_matrix_attachment_core(
                 sender=sender,
                 minutes=minutes,
                 filename_hint=filename_hint,
-                limit=100,
+                limit=MATRIX_MEDIA_FETCH_LIMIT,
             )
     except MatrixClientError as exc:
         raise HTTPException(status_code=502, detail=str(exc))

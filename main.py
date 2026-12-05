@@ -152,6 +152,40 @@ async def lifespan(app: FastAPI):
     t = threading.Thread(target=_ssh_pool_cleanup_loop, daemon=True)
     t.start()
 
+    # ---- 巡检分层调度器 (2026-12-05 修复) ----
+    # app/services/inspection_tier_dispatcher.py 提供 tick_once / --loop，
+    # 但没有任何地方自动拉起它，导致 inspection_tier_schedules.next_run_at
+    # 从 2026-06-06 起再没推进 —— 三层巡检空转近半年，2026-11-25 的 xmrig
+    # 入侵没有任何自动巡检记录。这里在启动时起常驻守护线程。
+    # 环境变量 OPS_TIER_DISPATCHER=0 可关闭。
+    def _tier_dispatcher_loop():
+        import os as _os
+        import time as _time
+        if str(_os.getenv("OPS_TIER_DISPATCHER", "1")).strip() in ("0", "false", "False", ""):
+            logger.info("  巡检分层调度器: 已通过 OPS_TIER_DISPATCHER 关闭")
+            return
+        interval = 30
+        try:
+            from app.services.inspection_tier_dispatcher import tick_once
+        except Exception:
+            logger.exception("  巡检分层调度器: import 失败, 已跳过")
+            return
+        _time.sleep(20)
+        logger.info("  巡检分层调度器已启动 (interval=%ss)", interval)
+        while True:
+            try:
+                results = tick_once()
+                if results:
+                    logger.info("  巡检分层调度器: 本轮执行 %d 个 tier", len(results))
+            except Exception:
+                logger.exception("  巡检分层调度器 tick 失败")
+            _time.sleep(interval)
+
+    try:
+        threading.Thread(target=_tier_dispatcher_loop, daemon=True, name="tier-dispatcher").start()
+    except Exception:
+        logger.exception("Failed to start inspection tier dispatcher")
+
     yield
 
     from app.api.deploy._shared import _shutdown_log_db

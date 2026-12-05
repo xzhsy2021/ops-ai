@@ -60,7 +60,18 @@ DEFAULT_THRESHOLDS = {
     "banned_ips_high": 5,        # 被封禁 IP 数 >= 该值 → HIGH
     "banned_ips_medium": 1,      # 被封禁 IP 数 >= 该值 → MEDIUM
     "account_changes_medium": 1, # 账户变更 >= 该值 → MEDIUM
-    "loadavg1_high": 4.0,        # 1 分钟负载 >= 该值 → HIGH
+    # 2026-12-05 修复: 4.0 是 4 核机器的满载线, xmrig 挖矿时 load 恰好 3.00 卡在下面,
+    # 一周无人发现 (2026-11-25 事件)。下调到 2.0, 让"半核以上持续排队"就能告警。
+    "loadavg1_high": 2.0,        # 1 分钟负载 >= 该值 → HIGH
+    # 2026-12-05 新增: 成功登录白名单。此前 evaluate_risk 对 login_records 直接 pass,
+    # 导致攻击者用窃取密钥拿到 root 也判为 LOW。白名单外的成功登录一律 MEDIUM 起。
+    "trusted_login_ips": (
+        "127.0.0.1",
+        "129.226.161.248",   # 跳板机
+        "219.155.88.194",    # 运维出口
+        "47.242.110.74",
+        "47.245.29.145",
+    ),
 }
 
 # security_monitor 标记字段在服务器 metadata_json 中的位置
@@ -72,10 +83,20 @@ SECURITY_MONITOR_KEY = "security_monitor"
 GENERATE_REPORT_CMD = r"""export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 echo "## 每日安全巡检报告 $(date '+%F %T')"
 echo
-echo "### 1. 今日登录记录 (aureport, 最近25条)"
-timeout 8 aureport -l -i -ts today 2>/dev/null | tail -25 || echo "无记录"
+echo "### 1. 今日登录记录 (含密钥登录, 最近25条)"
+echo "--- 成功登录 (USER_START, 已排除 cron) ---"
+grep -h '^type=USER_START' /var/log/audit/audit.log* 2>/dev/null \
+  | grep -v 'terminal=cron' | grep -v 'exe="/usr/sbin/cron"' \
+  | awk 'match($0, /audit\([0-9]+/) { print substr($0, RSTART+6, RLENGTH-6) "\t" $0 }' \
+  | sort -n | cut -f2- | tail -25 \
+  | sed -E 's/.*acct="([^"]+)".*hostname=([^ ]+) .*terminal=([^ ]+).*/  \2 -> \1 (\3)/' \
+  | head -25 || echo "  无"
 echo
-echo "### 2. 今日登录失败次数: $(timeout 8 aureport -l -i --failed -ts today 2>/dev/null | grep -cE '^[0-9]+\.' )"
+echo "--- 失败登录 (最近10条) ---"
+grep -h '^type=USER_LOGIN' /var/log/audit/audit.log* 2>/dev/null | grep 'res=failed' \
+  | tail -10 | sed -E 's/.*addr=([^ ]+).*/  \1/' | head -10 || echo "  无"
+echo
+echo "### 2. 今日登录失败次数: $(grep -h '^type=USER_LOGIN' /var/log/audit/audit.log* 2>/dev/null | grep -c 'res=failed')"
 echo
 echo "### 3. 今日账户变更"
 timeout 8 ausearch -ts today -m ADD_USER,DEL_USER,ADD_GROUP,DEL_GROUP,CHUSER_ID,CHGRP_ID,USER_CHAUTHTOK 2>/dev/null | tail -20 || echo "无记录"
@@ -84,7 +105,22 @@ echo "### 4. 当前被 fail2ban 封禁的 IP"
 timeout 5 fail2ban-client status sshd 2>/dev/null | sed -n '/Banned IP list/,+1p' || echo "无封禁"
 echo
 echo "### 5. 系统负载"
-uptime"""
+uptime
+echo
+echo "### 6. TOP CPU 进程 (实时)"
+ps -eo pcpu,pid,user,args --sort=-pcpu --no-headers 2>/dev/null | head -8
+echo
+echo "--- 已知挖矿进程名检测 ---"
+ps -eo pid,args --no-headers 2>/dev/null | grep -iE 'xmrig|kdevtmpfsi|kinsing|ccminer|ethminer|phoenixminer|t-rex|nbminer|lolminer|xmr-stak|minerd' | grep -v grep || echo "  无"
+echo
+echo "### 7. 最近 1 天新增可执行文件 (危险目录)"
+find /usr/local/bin /usr/local/sbin /tmp /var/tmp /dev/shm -maxdepth 2 -type f -perm -u+x -newermt '-1 day' 2>/dev/null \
+  | grep -vE '^/usr/local/(s?bin)/(security-daily-summary\.sh|security-alert\.sh|resource-monitor\.sh|audit-alert-watcher\.sh|install_security_monitor\.sh)$' \
+  | grep -vE '^/tmp/tmp\.|^/tmp/systemd-private' | head -10 || echo "  无"
+echo
+echo "### 8. SSH authorized_keys 指纹"
+ssh-keygen -lf /root/.ssh/authorized_keys 2>/dev/null || echo "  无文件"
+echo "  行数: $(wc -l < /root/.ssh/authorized_keys 2>/dev/null || echo 0)"""
 
 
 def _utcnow() -> datetime:
@@ -313,6 +349,26 @@ def evaluate_risk(items: List[Dict[str, Any]],
     if load1 is not None and load1 >= thr["loadavg1_high"]:
         level = max_level(level, "HIGH")
         reasons.append(f"1 分钟负载 {load1}，超过高危阈值 {thr['loadavg1_high']}")
+
+    # 2026-12-05 新增: 白名单外的成功登录视为风险。
+    # 背景: 2026-11-25 攻击者用窃取密钥从 164.68.100.175 拿到 root,
+    # 原实现 (下面 _risk_objects 里 login_records 直接 pass) 判为 LOW, 完全没告警。
+    trusted = {str(x).strip() for x in (thr.get("trusted_login_ips") or ()) if str(x).strip()}
+    outside: List[str] = []
+    for ev in ((by_kind.get("login_records") or {}).get("events") or []):
+        addr = str(ev.get("host") or "").strip()
+        if not addr or addr in ("?", "unknown"):
+            continue
+        if trusted and addr not in trusted:
+            outside.append(addr)
+    if outside:
+        uniq = sorted(set(outside))
+        # 境外/未知来源的 root 级成功登录 = 很可能已被入侵
+        level = max_level(level, "HIGH")
+        reasons.append(
+            "白名单外的成功登录来源: " + ", ".join(uniq[:8])
+            + (f" (共 {len(uniq)} 个)" if len(uniq) > 8 else "")
+        )
 
     return level, reasons
 

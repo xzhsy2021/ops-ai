@@ -64,6 +64,8 @@ def agent_get_context_pack(args, ctx, db):
     pack["next_step"] = (
         "按 flows 索引选择本次任务的 flow_id，调用 ops.integration.get_flow_guide"
         "（flow_id=…）获取机器可读分步编排；与本地记忆冲突时以本 pack 为准。"
+        "每次任务只取一次 pack + 一次 guide，流程给出工具名与参数名后直接调用，"
+        "不要先 tool_search/tool_describe 发现工具或反复查 list_*。"
     )
     return pack
 
@@ -123,6 +125,8 @@ def agent_get_flow_guide(args, ctx, db):
     guide["next_step"] = (
         "按 steps 顺序执行：每步工具返回的 next_step 字段是权威指令；"
         "atomic=true 的流程必须一轮推进到'等待审批'，禁止中途停下回报状态。"
+        "步骤里已点名的工具直接调用即可，不要先 tool_search/tool_describe 去发现工具；"
+        "targets/服务名/开关名都在 pack.facts 与 hard_rules 里，不要重复查。"
     )
     return guide
 

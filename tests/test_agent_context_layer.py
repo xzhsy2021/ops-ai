@@ -626,6 +626,38 @@ def test_service_update_flow_carries_env_toggle(env, ctx):
     assert "restart" in joined and "service_env_flags" in joined
 
 
+def test_service_update_flow_hardened_against_rediscovery(env, ctx):
+    """服务更新流程必须把「直接按流程调用、不要再发现工具」写死在硬规则里。
+
+    实测（2026-12-15 crypto-trader 09:22 run）：模型花了数分钟做
+    tool_search x15 / tool_describe x7 / skill 读取 / 重复 get_context_pack /
+    list_services / list_servers，才发出第一个 prepare_plan；一次只发一个服务
+    的旧流程说明（单步 SERVICE_CONTROL）也会把多服务诉求引向多轮往返。
+    """
+    r = _call(
+        env, "ops.integration.get_flow_guide",
+        {"flow_id": "service-update", "system_name": "crypto-trader"}, ctx,
+    )
+    joined = "\n".join(r["hard_rules"])
+    assert "不要先 tool_search/tool_describe" in r["steps"][0]["purpose"]
+    assert "不要先 tool_search/tool_describe" in r["next_step"]
+    # 发现工具与重复查事实被显式禁止
+    assert "不要再 tool_search / tool_describe" in joined
+    assert "list_services / list_servers" in joined
+    # 多服务：一个计划多个 SERVICE_CONTROL step，dependencies 在 step 顶层
+    assert "每个服务各建一个 SERVICE_CONTROL step" in joined
+    assert "dependencies 与 step_key 同级" in joined
+    assert "多个服务" in str(r["steps"][1]["args_hint"]["steps"])
+    # environment 不能再写死默认 test
+    assert "实际环境" in str(r["steps"][1]["args_hint"]["environment"])
+    assert r["steps"][1]["args_hint"]["environment"] != "test"
+    # 未登记开关名不得臆造；批准被拒是权限问题不是链路失败
+    assert "不得自造变量名" in joined
+    assert "临时授权不覆盖该环境" in joined
+    # 异步受理只发一条、不 wait_job
+    assert "不要 wait_job" in joined
+
+
 def test_facts_expose_service_env_flags(env, ctx):
     """facts 暴露每个服务的按次开关名与默认值——变量名不得靠 agent 记忆。"""
     from app.db.models import Service

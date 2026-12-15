@@ -282,12 +282,14 @@ def test_prepare_plan_idempotent_for_duplicate_manifest(db):
 # ── execute_plan ──
 
 def test_execute_plan_consumes_once_and_invokes_executor(db):
-    """execute_plan 消费一次并调用 PlanExecutor。"""
+    """execute_plan 消费一次，并在后台线程里调用 PlanExecutor（默认 async）。"""
     from app.services.tool_adapters.approval_tools import (
         approval_prepare_plan,
         approval_execute_plan,
     )
     from app.services.plan_executor import PlanExecutor
+    from app.db.models import OperationJob
+    import time
 
     suffix = "execute-basic"
     ctx = _ctx(approver_matrix_ids=["@alice:matrix.org"])
@@ -310,6 +312,16 @@ def test_execute_plan_consumes_once_and_invokes_executor(db):
             ctx=ctx,
             db=db,
         )
+        # 默认 async：立即返回受理回执，执行器在后台线程里跑
+        assert result["accepted"] is True
+        assert result["completed"] is False
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            job = db.query(OperationJob).filter(OperationJob.id == result["job_id"]).first()
+            db.expire_all()
+            if job is not None and job.status in ("success", "failed"):
+                break
+            time.sleep(0.05)
         mock_execute.assert_called_once()
 
     assert result["plan_id"] == prepared["plan_id"]

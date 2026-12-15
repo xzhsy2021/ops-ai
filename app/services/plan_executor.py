@@ -15,12 +15,15 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
 from app.db.models import ExecutionPlan, ExecutionPlanStep, OperationJob
+
+logger = logging.getLogger(__name__)
 
 
 def _utcnow() -> datetime:
@@ -534,13 +537,23 @@ class PlanExecutor:
         self.db = db
         self._handlers = dict(STEP_HANDLERS if handlers is None else handlers)
 
-    def execute(self, plan_id: str) -> ExecutionPlan | None:
+    def execute(
+        self,
+        plan_id: str,
+        job_id: str | None = None,
+        result_builder: Callable[[ExecutionPlan], dict[str, Any]] | None = None,
+    ) -> ExecutionPlan | None:
         """执行已审批的计划。返回更新后的 ExecutionPlan。
 
         - PENDING_APPROVAL / REJECTED / EXPIRED：直接返回，不执行。
         - SUCCEEDED / FAILED / PARTIAL_FAILED：直接返回（终态）。
         - APPROVED：置 RUNNING 并顺序执行步骤。
         - RUNNING：恢复执行；若存在 RUNNING 残留步骤则标记 FAILED。
+
+        ``job_id`` 给定时复用调用方已入队的 OperationJob（异步受理路径：
+        入队与执行解耦），不再新建 job；``result_builder`` 给定时把完整
+        结果载荷（与同步返回同构）写进 ``job.result_json``，供后台任务
+        完成后由 ops.get_job_status 读取。两者都缺省时保持旧行为不变。
         """
         plan = self.db.query(ExecutionPlan).filter(
             ExecutionPlan.id == plan_id
@@ -569,21 +582,30 @@ class PlanExecutor:
             plan.status = "RUNNING"
         plan.started_running_at = None  # 无此字段，忽略
 
-        # 创建计划级 OperationJob 审计记录
-        job = OperationJob(
-            job_type="execution_plan",
-            source="execution_plan",
-            source_tool="ops.approval.execute_plan",
-            title=f"执行计划: {plan.id}",
-            status="running",
-            progress=10,
-            risk_level=plan.risk_level or "high",
-            operator=plan.approved_by or "system",
-            target=plan.system_name or None,
-            request_json=plan.manifest or {},
-        )
-        self.db.add(job)
-        self.db.flush()
+        # 计划级 OperationJob 审计记录：优先复用调用方已入队的 job
+        job = None
+        if job_id:
+            job = self.db.query(OperationJob).filter(OperationJob.id == job_id).first()
+        if job is None:
+            job = OperationJob(
+                job_type="execution_plan",
+                source="execution_plan",
+                source_tool="ops.approval.execute_plan",
+                title=f"执行计划: {plan.id}",
+                status="running",
+                progress=10,
+                risk_level=plan.risk_level or "high",
+                operator=plan.approved_by or "system",
+                target=plan.system_name or None,
+                request_json=plan.manifest or {},
+            )
+            self.db.add(job)
+            self.db.flush()
+        else:
+            job.status = "running"
+            job.progress = max(job.progress or 0, 10)
+            if job.started_at is None:
+                job.started_at = _utcnow()
         plan.execution_job_id = job.id
         self.db.commit()
         self.db.refresh(plan)
@@ -597,30 +619,47 @@ class PlanExecutor:
             plan.status = final_status
             job.status = "success" if final_status == "SUCCEEDED" else "failed"
             job.progress = 100
-            job.result_json = {
-                "plan_status": final_status,
-                "steps": [
-                    {"step_key": s.step_key, "status": s.status}
-                    for s in plan.steps
-                ],
-            }
-            job.finished_at = _utcnow()
             if final_status != "SUCCEEDED":
                 failed = next((s for s in plan.steps if s.status == "FAILED"), None)
                 if failed:
                     plan.failure_reason = failed.error_message
                     job.error_message = failed.error_message
+            job.result_json = self._job_result(plan, final_status, result_builder)
+            job.finished_at = _utcnow()
         except Exception as e:
             plan.status = "FAILED"
             plan.failure_reason = str(e)
             job.status = "failed"
             job.progress = 100
             job.error_message = str(e)
+            job.result_json = self._job_result(plan, "FAILED", result_builder)
             job.finished_at = _utcnow()
 
         self.db.commit()
         self.db.refresh(plan)
         return plan
+
+    @staticmethod
+    def _job_result(
+        plan: ExecutionPlan,
+        final_status: str,
+        result_builder: Callable[[ExecutionPlan], dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        """job.result_json 载荷：有 result_builder 时写完整结果，否则保持旧摘要结构。"""
+        if result_builder is not None:
+            try:
+                payload = result_builder(plan)
+                if isinstance(payload, dict):
+                    return payload
+            except Exception:
+                logger.exception("构建执行计划结果载荷失败，回退为摘要结构")
+        return {
+            "plan_status": final_status,
+            "steps": [
+                {"step_key": s.step_key, "status": s.status}
+                for s in plan.steps
+            ],
+        }
 
     def _run_steps(
         self,

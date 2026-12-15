@@ -384,7 +384,7 @@ def list_systems_tool(args, ctx, db):
 @registry.register(
     name="ops.list_services",
     title="查询服务配置",
-    description="列出数据库中的系统/项目服务配置。",
+    description="列出数据库中的系统/项目服务配置。默认只返回摘要（不含大段 template_variables 部署配置）；需要部署路径/环境变量等完整配置时才传 detail=full。",
     scopes=["ops:read"],
     risk="low",
     category="app",
@@ -392,32 +392,54 @@ def list_systems_tool(args, ctx, db):
     ai_auto_callable=True,
     input_schema={
         "type": "object",
-        "properties": {"system": {"type": "string"}, "keyword": {"type": "string"}, "limit": {"type": "integer", "default": 100}},
+        "properties": {
+            "system": {"type": "string"},
+            "keyword": {"type": "string"},
+            "limit": {"type": "integer", "default": 100},
+            "detail": {
+                "type": "string",
+                "enum": ["summary", "full"],
+                "description": "返回粒度：summary（默认）仅摘要字段；full 额外带完整 template_variables（部署路径/环境变量等，体积大，仅在确实需要时使用）",
+            },
+        },
         "additionalProperties": False,
     },
 )
 def list_services_tool(args, ctx, db):
     system = str(args.get("system") or "").strip()
+    full = str(args.get("detail") or "summary").strip().lower() == "full"
     items = []
     from app.db.models import Service
     query = db.query(Service)
     if system:
         query = query.filter(Service.system_name == system)
     for row in query.order_by(Service.system_name, Service.name).all():
-        items.append({
+        item = {
             "system_name": row.system_name,
             "name": row.name,
             "display_name": row.display_name or row.name,
             "template": row.template or "",
             "servers": row.servers or [],
-            "template_variables": row.template_variables or {},
             "source": "database",
-        })
+        }
+        template_variables = row.template_variables if isinstance(row.template_variables, dict) else {}
+        if full:
+            item["template_variables"] = template_variables or {}
+        else:
+            # 默认摘要仍带按次开关名：agent 必须知道哪个服务支持哪个 env flag，
+            # 这部分很小且常被需要；其余部署细节走 detail=full。
+            flags = template_variables.get("env_flags")
+            if isinstance(flags, dict) and flags:
+                item["env_flags"] = {str(k): str(v) for k, v in flags.items()}
+        items.append(item)
     items, total = _filter_items(items, args.get("keyword") or "", args.get("limit") or 100)
+    summary = f"查询到 {total} 个服务{_truncation_note(len(items), total)}"
+    if not full:
+        summary += "（摘要模式，未含 template_variables；需要完整配置传 detail=full）"
     return {
         "items": items,
         "total": total,
-        "summary": f"查询到 {total} 个服务{_truncation_note(len(items), total)}",
+        "summary": summary,
     }
 
 

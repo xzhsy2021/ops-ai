@@ -102,6 +102,40 @@ def test_list_services_tool_reports_true_total(db):
     assert "仅返回前" not in narrowed["summary"], "未截断时不应出现截断说明"
 
 
+def test_list_services_tool_default_summary_and_full_detail(db):
+    """list_services 默认瘦身：不回 template_variables 全量；detail=full 才回完整配置。"""
+    heavy = {
+        "compose_dir": "/data/crypto-trader",
+        "deploy_path": "/data/crypto-trader/system",
+        "servers_by_env": {"test": ["cc-test2"], "prod": ["cc-1", "cc-2"]},
+        "wait_after_up": 30,
+        "env_flags": {"SYSTEM_TRACE": "false"},
+    }
+    db.add(Service(system_name="crypto-trader", name="system", template="generic", template_variables=heavy))
+    db.commit()
+
+    summary = list_services_tool({"system": "crypto-trader"}, None, db)
+    assert summary["total"] == 1
+    item = summary["items"][0]
+    assert item["name"] == "system" and item["system_name"] == "crypto-trader"
+    assert "template_variables" not in item, "默认摘要不应回传完整 template_variables"
+    assert "compose_dir" not in str(summary) and "servers_by_env" not in str(summary)
+    # 小而常用的按次开关仍保留在摘要里
+    assert item.get("env_flags") == {"SYSTEM_TRACE": "false"}
+    assert "detail=full" in summary["summary"]
+
+    full = list_services_tool({"system": "crypto-trader", "detail": "full"}, None, db)
+    full_item = full["items"][0]
+    assert full_item["template_variables"] == heavy
+    assert "detail=full" not in full["summary"]
+
+    # 无 env_flags 的服务摘要不凭空造字段
+    db.add(Service(system_name="crypto-trader", name="bare", template="generic", template_variables={}))
+    db.commit()
+    bare = next(i for i in list_services_tool({"system": "crypto-trader"}, None, db)["items"] if i["name"] == "bare")
+    assert "env_flags" not in bare and "template_variables" not in bare
+
+
 def test_list_environments_tool_reports_true_total(db):
     for i, name in enumerate(("prod", "test", "staging")):
         db.add(SystemEnvironment(system_name="crypto-trader", name=name, category="test", servers=[{"id": f"s{i}"}]))

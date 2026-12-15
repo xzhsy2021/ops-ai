@@ -244,6 +244,11 @@ def test_mcp_capability_service_owns_alias_payload_and_call_contract(tmp_path):
         data = json.loads(response["content"][0]["text"])
         assert data["tool"] == "ops.contract.service_call"
         assert data["result"]["value"] == 3
+        # 紧凑序列化：不再输出缩进/换行（工具结果整段进 agent 上下文，排版空白纯属浪费）
+        text = response["content"][0]["text"]
+        assert "\n" not in text and '": "' not in text, "MCP 工具结果应为紧凑 JSON"
+        compact = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        assert text == compact
     finally:
         registry._tools.pop("ops.contract.service_call", None)
         db.close()

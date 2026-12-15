@@ -507,7 +507,8 @@ def test_execute_plan_next_step_guides_by_status():
     import sys as _sys
 
     code = _sys.modules["app.services.tool_adapters.approval_tools"].__dict__
-    src = inspect.getsource(code["approval_execute_plan"])
+    # 结果组装（含状态分派 next_step）已抽成模块级 helper，同步返回与后台 job.result 共用
+    src = inspect.getsource(code["_approval_execution_result"])
     assert "PARTIAL_FAILED" in src and "save_lesson" in src
     assert "失败计划是终态" in src
     assert "不要重新执行" in src or "不能重试 execute_plan" in src
@@ -768,8 +769,9 @@ def test_prepare_and_execute_step_discipline(env, ctx):
     for fn in (approval_tools.approval_prepare_plan,
                approval_tools.approval_prepare_service_control,
                approval_tools.approval_execute,
-               approval_tools.approval_execute_plan):
+               # execute_plan 的 next_step 由结果/受理两个 helper 生成（同步返回与后台 job.result 共用）
+               approval_tools._approval_execution_result,
+               approval_tools._approval_execution_accepted):
         src = inspect.getsource(fn)
         assert "唯一消息" in src or "唯一回报" in src, fn.__name__
         assert "第二条" in src, fn.__name__
-

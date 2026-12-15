@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import secrets
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict
 from fastapi import HTTPException
@@ -2415,96 +2417,22 @@ def approval_prepare_plan(args, ctx, db):
             + "room_id=审批消息所在房间、approver_matrix_id=审批人 Matrix ID。"
             "不要因'缺少上下文'而停止——房间与审批人就是审批消息本身携带的，"
             "直接调用即可。"
+            "execute_plan 默认异步（mode=async）：调用后立即拿到受理回执（job_id），"
+            "把受理回执原样发到房间作为唯一消息后结束本轮——不要调用 ops.wait_job 或轮询等待；"
+            "需要结果时用 ops.get_job_status(job_id) 查询，把 job.result.reply_template 原样发到房间。"
         ),
     }
 
 
-@registry.register(
-    name="ops.approval.execute_plan",
-    title="执行已审批的执行计划",
-    description="消费一次性确认短语（如「批准发布+健康检查 crypto-trader@test A3F9C2D1」），验证通过后将执行计划置为可执行并按冻结步骤顺序执行。安全门禁是确认短语本身（一次性、15 分钟过期、绑定房间+事件、内容指纹防跨计划复用），而非调用方 token scope，因此只需 ops:read。生产环境（environment=prod）另有第 4 层防护 strict_prod_confirmation：除短语外还必须回传 prepare_plan 返回的 prod_confirm_text（固定从句「我确认生产操作」），审批人也必须在同一条消息里同时给出该从句。",
-    scopes=["ops:read"],
-    risk="low",
-    category="approval_execute",
-    write=False,
-    input_schema={
-        "type": "object",
-        "properties": {
-            "plan_id": {"type": "string", "description": "执行计划 ID"},
-            "short_code": {"type": "string", "description": "一次性确认短语，来自 prepare_plan 返回（如 批准发布+健康检查 crypto-trader@test A3F9C2D1）"},
-            "prod_confirm_text": {"type": "string", "description": "生产环境额外确认从句（第 4 层）：environment 为生产时，prepare_plan 返回的 prod_confirm_text 给出固定中文（如 我确认生产操作），审批人必须在同一条消息里同时给出该从句与一次性短语。把从句原样放在这里；若审批人写成「批准 <短语> <从句>」整行，也可只把整行放进 short_code，系统会自动剥离从句。"},
-            "message_context": message_context_schema(),
-            "approver_matrix_id": {"type": "string", "description": "审批人的 Matrix user ID"},
-            "room_id": {"type": "string", "description": "Matrix 房间 ID"},
-            "approval_event_id": {"type": "string", "description": "审批消息的 Matrix 事件 ID"},
-        },
-        "required": ["plan_id", "short_code"],
-        "additionalProperties": False,
-    },
-)
-def approval_execute_plan(args, ctx, db):
-    """消费确认短语并执行已审批的计划。"""
-    approval_context = normalize_message_context(
-        args.get("message_context") or {
-            "room_id": args.get("room_id"),
-            "request_event_id": args.get("approval_event_id"),
-            "sender_matrix_id": args.get("approver_matrix_id"),
-            "content_sha256": args.get("content_sha256") or "0" * 64,
-        }
-    )
-    service = ExecutionPlanService(db)
-    plan = service.consume(
-        plan_id=args["plan_id"],
-        short_code=args["short_code"],
-        approver_matrix_id=approval_context.sender_id,
-        room_id=approval_context.conversation_id,
-        approval_event_id=approval_context.message_id,
-        approval_context=approval_context,
-        prod_confirm_text=args.get("prod_confirm_text"),
-    )
-    if not plan:
-        # consume 失败的具体原因（短语碰撞/旧计划终态/过期/人不对/隔离拒绝…），
-        # 供 Agent 生成一条准确、可行动的房间回复，而不是自由发挥长篇解释。
-        reason = getattr(service, "last_consume_error", "") or "确认短语无效、已过期、已被消费、房间不匹配或计划内容已变化"
-        old_plan = db.query(ExecutionPlan).filter(ExecutionPlan.id == args["plan_id"]).first()
-        stale_hint = ""
-        if old_plan and old_plan.status != "PENDING_APPROVAL":
-            stale_hint = (
-                f"该短语对应计划 {old_plan.id[:8]}... 当前状态 {old_plan.status}（终态，不会重复执行）。"
-                "若用户意图是新一次部署：新附件+新请求会生成新计划与新短语，"
-                "请用户回复新回执里的「批准 …」行即可，不要用旧短语。"
-            )
-        return {
-            "ok": False,
-            "error": reason,
-            "error_code": "consume_failed",
-            "plan_id": args["plan_id"],
-            "plan_status": old_plan.status if old_plan else None,
-            "stale_plan_hint": stale_hint,
-            "next_step": (
-                f"向房间回复一条简短说明（≤3 行）：短语消费失败原因={reason}。"
-                + (f" {stale_hint}" if stale_hint else "")
-                + "不要展开复述执行过程或历史计划细节。"
-            ),
-        }
+def _approval_execution_result(plan) -> Dict[str, Any]:
+    """执行完成后的完整结果载荷：同步返回与后台 job.result_json 共用同一份。
 
-    # 同步执行计划内全部步骤
-    from app.services.plan_executor import PlanExecutor
-    executor = PlanExecutor(db)
-    plan = executor.execute(plan.id)
-
-    if not plan:
-        return {
-            "ok": False,
-            "error": "执行器未找到执行计划（计划可能在 consume 与执行之间被并发删除）",
-            "error_code": "plan_missing",
-            "plan_id": args["plan_id"],
-            "plan_status": None,
-            "next_step": "请用 ops.approval.list 查询该计划的当前状态；若已不存在，请用户重新发起部署请求生成新计划。",
-        }
-
+    状态分派（SUCCEEDED / PARTIAL_FAILED / FAILED / 其他）决定 next_step 引导，
+    文字与旧同步实现保持一致，Agent 侧行为不变。
+    """
     result = {
         "ok": plan.status == "SUCCEEDED",
+        "completed": True,
         "plan_id": plan.id,
         "message_context": {
             "channel": plan.channel,
@@ -2582,6 +2510,298 @@ def approval_execute_plan(args, ctx, db):
     else:
         result["next_step"] = f"计划 {plan.id} 状态 {plan.status}：等待执行完成或人工介入。"
     return result
+
+
+def _execution_accepted_reply_template(plan) -> str:
+    """异步受理回执：只说「已批准、后台执行中」，不播报过程。"""
+    approver_display = _display_approver(plan.approved_by or "")
+    if plan.temporary_grant_id:
+        approver_display += "（临时自审批授权）"
+    lines = [
+        f"⏳ 计划已批准，后台执行中 `{plan.status}`",
+        f"计划 `{plan.id[:8]}...`｜{len(plan.steps or [])} 个步骤",
+        f"审批人：{approver_display}",
+        f"对象：{plan.system_name or '-'} / {plan.service_name or '-'} / {plan.environment or '-'}",
+        "",
+        "（本条为受理回执，执行结果完成后另行回报）",
+    ]
+    return "\n".join(lines)
+
+
+def _approval_execution_accepted(plan, job, mode: str, timed_out: bool = False) -> Dict[str, Any]:
+    """受理回执：计划已批准并入队，步骤在后台执行，本轮不等待。"""
+    return {
+        "ok": True,
+        "accepted": True,
+        "completed": False,
+        "timed_out": timed_out,
+        "mode": mode,
+        "plan_id": plan.id,
+        "job_id": job.id,
+        "execution_job_id": job.id,
+        "job_status": job.status,
+        "message_context": {
+            "channel": plan.channel,
+            "channel_account_id": plan.channel_account_id,
+            "conversation_id": plan.conversation_id,
+            "message_id": plan.request_message_id,
+            "sender_id": plan.request_sender_id,
+            "content_sha256": plan.content_sha256,
+        },
+        "plan_digest": plan.plan_digest,
+        "status": plan.status,
+        "approved_by": plan.approved_by,
+        "approved_at": plan.approved_at.isoformat() if plan.approved_at else None,
+        "failure_reason": None,
+        "steps": [
+            {
+                "step_key": s.step_key,
+                "action_type": s.action_type,
+                "status": s.status,
+                "result": None,
+                "error_message": None,
+                "attempt_count": s.attempt_count,
+            }
+            for s in plan.steps
+        ],
+        "reply_template": _execution_accepted_reply_template(plan),
+        "message": f"执行计划已受理，后台执行中: {plan.id}",
+        "next_step": (
+            "把 reply_template 原样发送到房间作为唯一回报——只发这一条受理回执"
+            "（不要再补发第二条状态汇报 / 参数明细 / 过程复述），发出后立即结束本轮。"
+            "执行在后台进行：不要调用 ops.wait_job 或轮询等待，也不要在房间里播报进度。"
+            f"后续只有在用户询问进度或收到完成通知时，才调用 ops.get_job_status(job_id={job.id})；"
+            "查到终态后把 job.result 里的 reply_template 原样发到房间作为完成回执（同样只发一条）。"
+        ),
+    }
+
+
+def _create_execution_job(plan, db):
+    """入队一个 queued 的计划级 OperationJob，并关联到计划。"""
+    from app.db.models import OperationJob
+
+    job = OperationJob(
+        job_type="execution_plan",
+        source="execution_plan",
+        source_tool="ops.approval.execute_plan",
+        title=f"执行计划: {plan.id}",
+        status="queued",
+        progress=0,
+        risk_level=plan.risk_level or "high",
+        operator=plan.approved_by or "system",
+        target=plan.system_name or None,
+        request_json=plan.manifest or {},
+    )
+    db.add(job)
+    db.flush()
+    plan.execution_job_id = job.id
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def _sync_timeout_seconds(raw) -> float:
+    """sync 模式等待上限：入参 > 环境变量 OPS_EXECUTE_PLAN_SYNC_TIMEOUT_SECONDS > 30s，夹在 1..600s。"""
+    try:
+        env_default = float(os.getenv("OPS_EXECUTE_PLAN_SYNC_TIMEOUT_SECONDS", "30"))
+    except (TypeError, ValueError):
+        env_default = 30.0
+    value = env_default if raw in (None, "") else raw
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        value = env_default
+    return max(1.0, min(600.0, value))
+
+
+def _wait_for_job(db, job_id: str, timeout_seconds: float) -> bool:
+    """轮询后台 job 是否进入终态（success/failed）。超时返回 False，不取消后台执行。"""
+    from app.db.models import OperationJob
+
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    while True:
+        db.expire_all()
+        job = db.query(OperationJob).filter(OperationJob.id == job_id).first()
+        if job is not None and job.status in ("success", "failed"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def _execution_start_failed(plan, job, db, message: str) -> Dict[str, Any]:
+    """后台线程起不来：job 与计划都置失败，不留永远 queued 的 job。"""
+    reason = f"后台执行线程启动失败: {message}"
+    job.status = "failed"
+    job.progress = 100
+    job.error_message = reason
+    job.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    job.result_json = {
+        "ok": False,
+        "completed": True,
+        "error": reason,
+        "error_code": "execution_start_failed",
+        "plan_id": plan.id,
+        "status": "FAILED",
+        "failure_reason": reason,
+        "steps": [{"step_key": s.step_key, "status": s.status} for s in plan.steps],
+    }
+    plan.status = "FAILED"
+    plan.failure_reason = reason
+    db.commit()
+    return {
+        "ok": False,
+        "error": reason,
+        "error_code": "execution_start_failed",
+        "plan_id": plan.id,
+        "job_id": job.id,
+        "execution_job_id": job.id,
+        "plan_status": plan.status,
+        "status": plan.status,
+        "next_step": (
+            "向房间回复一条简短说明（≤3 行）：计划已批准但后台执行未能启动，"
+            "计划已置 FAILED。失败计划是终态：不能重试 execute_plan，也不能用旧短语建新计划；"
+            "请用户重新发起请求生成新计划，不要静默重建。"
+        ),
+    }
+
+
+@registry.register(
+    name="ops.approval.execute_plan",
+    title="执行已审批的执行计划",
+    description="消费一次性确认短语（如「批准发布+健康检查 crypto-trader@test A3F9C2D1」），验证通过后将执行计划置为可执行并按冻结步骤顺序执行。默认异步（mode=async）：消费成功后立即入队并返回受理回执（job_id），步骤在后台执行，完成后用 ops.get_job_status(job_id) 查询（job.result 含完整回执）；mode=sync 时等待后台执行至多 timeout_seconds 秒后返回完整结果。安全门禁是确认短语本身（一次性、15 分钟过期、绑定房间+事件、内容指纹防跨计划复用），而非调用方 token scope，因此只需 ops:read。生产环境（environment=prod）另有第 4 层防护 strict_prod_confirmation：除短语外还必须回传 prepare_plan 返回的 prod_confirm_text（固定从句「我确认生产操作」），审批人也必须在同一条消息里同时给出该从句。",
+    scopes=["ops:read"],
+    risk="low",
+    category="approval_execute",
+    write=False,
+    input_schema={
+        "type": "object",
+        "properties": {
+            "plan_id": {"type": "string", "description": "执行计划 ID"},
+            "short_code": {"type": "string", "description": "一次性确认短语，来自 prepare_plan 返回（如 批准发布+健康检查 crypto-trader@test A3F9C2D1）"},
+            "prod_confirm_text": {"type": "string", "description": "生产环境额外确认从句（第 4 层）：environment 为生产时，prepare_plan 返回的 prod_confirm_text 给出固定中文（如 我确认生产操作），审批人必须在同一条消息里同时给出该从句与一次性短语。把从句原样放在这里；若审批人写成「批准 <短语> <从句>」整行，也可只把整行放进 short_code，系统会自动剥离从句。"},
+            "mode": {
+                "type": "string",
+                "enum": ["async", "sync"],
+                "default": "async",
+                "description": "async（默认）：消费成功后立即入队并返回受理回执（job_id），步骤在后台执行；sync：等待后台执行至多 timeout_seconds 秒后返回完整结果。",
+            },
+            "timeout_seconds": {"type": "number", "description": "仅 mode=sync 生效：等待后台执行的上限秒数（默认 30，可用环境变量 OPS_EXECUTE_PLAN_SYNC_TIMEOUT_SECONDS 调整），夹在 1..600。超时返回受理回执，后台继续执行。"},
+            "message_context": message_context_schema(),
+            "approver_matrix_id": {"type": "string", "description": "审批人的 Matrix user ID"},
+            "room_id": {"type": "string", "description": "Matrix 房间 ID"},
+            "approval_event_id": {"type": "string", "description": "审批消息的 Matrix 事件 ID"},
+        },
+        "required": ["plan_id", "short_code"],
+        "additionalProperties": False,
+    },
+)
+def approval_execute_plan(args, ctx, db):
+    """消费确认短语并执行已审批的计划。
+
+    默认 mode=async：消费成功后入队并立即返回受理回执，步骤在后台线程执行；
+    mode=sync：等待后台执行至多 timeout_seconds 秒（默认 30s），超时同样返回受理回执。
+    默认值可用环境变量 OPS_EXECUTE_PLAN_DEFAULT_MODE 覆盖（应急回滚到同步）。
+    """
+    plan_id = args["plan_id"]
+    mode = str(
+        args.get("mode") or os.getenv("OPS_EXECUTE_PLAN_DEFAULT_MODE", "async") or "async"
+    ).strip().lower()
+    if mode not in ("async", "sync"):
+        old_plan = db.query(ExecutionPlan).filter(ExecutionPlan.id == plan_id).first()
+        return {
+            "ok": False,
+            "error": f"mode 只能是 async 或 sync，收到: {mode}",
+            "error_code": "invalid_mode",
+            "plan_id": plan_id,
+            "plan_status": old_plan.status if old_plan else None,
+            "next_step": (
+                "用 mode=async（默认）或 mode=sync 重新调用 ops.approval.execute_plan；"
+                "本次未消费确认短语，短语仍然有效，不要让用户重新审批。"
+            ),
+        }
+    timeout_seconds = _sync_timeout_seconds(args.get("timeout_seconds"))
+    approval_context = normalize_message_context(
+        args.get("message_context") or {
+            "room_id": args.get("room_id"),
+            "request_event_id": args.get("approval_event_id"),
+            "sender_matrix_id": args.get("approver_matrix_id"),
+            "content_sha256": args.get("content_sha256") or "0" * 64,
+        }
+    )
+    service = ExecutionPlanService(db)
+    plan = service.consume(
+        plan_id=args["plan_id"],
+        short_code=args["short_code"],
+        approver_matrix_id=approval_context.sender_id,
+        room_id=approval_context.conversation_id,
+        approval_event_id=approval_context.message_id,
+        approval_context=approval_context,
+        prod_confirm_text=args.get("prod_confirm_text"),
+    )
+    if not plan:
+        # consume 失败的具体原因（短语碰撞/旧计划终态/过期/人不对/隔离拒绝…），
+        # 供 Agent 生成一条准确、可行动的房间回复，而不是自由发挥长篇解释。
+        reason = getattr(service, "last_consume_error", "") or "确认短语无效、已过期、已被消费、房间不匹配或计划内容已变化"
+        old_plan = db.query(ExecutionPlan).filter(ExecutionPlan.id == args["plan_id"]).first()
+        stale_hint = ""
+        if old_plan and old_plan.status != "PENDING_APPROVAL":
+            stale_hint = (
+                f"该短语对应计划 {old_plan.id[:8]}... 当前状态 {old_plan.status}（终态，不会重复执行）。"
+                "若用户意图是新一次部署：新附件+新请求会生成新计划与新短语，"
+                "请用户回复新回执里的「批准 …」行即可，不要用旧短语。"
+            )
+        return {
+            "ok": False,
+            "error": reason,
+            "error_code": "consume_failed",
+            "plan_id": args["plan_id"],
+            "plan_status": old_plan.status if old_plan else None,
+            "stale_plan_hint": stale_hint,
+            "next_step": (
+                f"向房间回复一条简短说明（≤3 行）：短语消费失败原因={reason}。"
+                + (f" {stale_hint}" if stale_hint else "")
+                + "不要展开复述执行过程或历史计划细节。"
+            ),
+        }
+
+    # 确认短语已一次性消费：入队 + 交给后台线程执行，本轮不再同步跑步骤
+    from app.services.plan_execution_worker import start_plan_execution
+
+    job = _create_execution_job(plan, db)
+    try:
+        start_plan_execution(plan.id, job.id, _approval_execution_result)
+    except Exception as exc:
+        return _execution_start_failed(plan, job, db, str(exc))
+
+    if mode == "sync":
+        if _wait_for_job(db, job.id, timeout_seconds):
+            db.expire_all()
+            plan = db.query(ExecutionPlan).filter(ExecutionPlan.id == plan_id).first()
+            if not plan:
+                return {
+                    "ok": False,
+                    "error": "执行器未找到执行计划（计划可能在 consume 与执行之间被并发删除）",
+                    "error_code": "plan_missing",
+                    "plan_id": plan_id,
+                    "job_id": job.id,
+                    "plan_status": None,
+                    "next_step": "请用 ops.approval.list 查询该计划的当前状态；若已不存在，请用户重新发起部署请求生成新计划。",
+                }
+            result = _approval_execution_result(plan)
+            result.update({
+                "mode": "sync",
+                "accepted": False,
+                "timed_out": False,
+                "job_id": job.id,
+                "execution_job_id": job.id,
+            })
+            return result
+        db.expire_all()
+        plan = db.query(ExecutionPlan).filter(ExecutionPlan.id == plan_id).first() or plan
+        return _approval_execution_accepted(plan, job, mode="sync", timed_out=True)
+
+    return _approval_execution_accepted(plan, job, mode="async")
 
 
 def _missing_plan_error(plan_id: str, db) -> dict:
@@ -2841,6 +3061,11 @@ def approval_reject(args, ctx, db):
             "revoke_reason": {"type": "string", "description": "撤销理由（revoke 可选）"},
             "status": {"type": "string", "enum": ["PENDING", "ACTIVE", "REVOKED", "EXPIRED"], "description": "query 状态过滤（可选）：PENDING 待确认 / ACTIVE 生效中 / REVOKED 已撤销 / EXPIRED 已过期"},
             "limit": {"type": "integer", "description": "query 返回数量上限（可选，默认 50，最大 200）"},
+            "detail": {
+                "type": "string",
+                "enum": ["summary", "full"],
+                "description": "query 返回粒度：summary（默认）只带决策所需字段；full 返回完整授权对象",
+            },
         },
         "required": ["operation", "message_context"],
         "additionalProperties": False,
@@ -2990,10 +3215,24 @@ def temporary_access(args, ctx, db):
                 environment_id=environment_id,
             )
 
+        # 默认摘要投影：列表里逐条回传完整授权对象（含消息 ID、摘要、审批人身份明细等）
+        # 会让 agent 上下文迅速膨胀；决策所需字段保留，完整对象用 detail=full 取。
+        summary_fields = (
+            "id", "beneficiary_actor_key", "channel", "channel_account_id", "conversation_id",
+            "system_id", "environment_id", "allowed_actions", "reason", "status",
+            "starts_at", "expires_at", "requested_by_actor_key", "approved_by_actor_key",
+            "revoked_by_actor_key", "revoked_at", "revoke_reason", "created_at",
+        )
+        full = str(args.get("detail") or "summary").strip().lower() == "full"
+        payload_items = []
+        for item in items:
+            data = item.to_dict()
+            payload_items.append(data if full else {k: data[k] for k in summary_fields if k in data})
         return {
             "ok": True,
             "total": len(items),
-            "items": [item.to_dict() for item in items],
+            "items": payload_items,
+            **({"note": "摘要模式，仅含关键字段；需要完整授权对象传 detail=full"} if not full else {}),
         }
 
     if operation in ("confirm", "revoke"):

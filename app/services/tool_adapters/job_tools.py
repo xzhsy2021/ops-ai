@@ -42,6 +42,7 @@ def list_jobs_tool(args: Dict[str, Any], ctx, db):
         "查询统一任务中心中的单个任务详情。用于轮询任务化工具（如 ops.inspection.run_security_daily、"
         "ops.inspection.run_servers_batch 等）的执行结果：status 为 success/failed 即完成，"
         "result 含执行结果与逐台明细，error_message 含失败原因。任务可能耗时数分钟，可反复轮询直到完成。只读。"
+        "ops.approval.execute_plan 默认异步：受理后用本工具按 job_id 查询后台执行结果，job.result 含完整回执（reply_template/next_step/steps）。"
         "中文: 查询任务状态/任务结果/轮询任务/任务完成了吗. "
     ),
     scopes=["ops:read"],

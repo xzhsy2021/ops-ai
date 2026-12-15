@@ -44,6 +44,7 @@ FORBIDDEN = [
     "禁止在工具调用失败（403/400/404）后静默结束轮次——任何失败都必须用 message 工具回报房间（见 L012）",
     "禁止计划失败后静默重建重跑：execute_plan 返回 FAILED/PARTIAL_FAILED 时，必须先把 reply_template（含失败步骤与失败原因）发到房间，再 save_lesson，然后等用户表态；禁止在房间没有失败回执的情况下直接换个计划ID再执行一遍（2026-11-16 事故：277BC5BC 部分失败后机器人零回报，前台操作人员不知道上一次已部分执行，见 L015）",
     "房间只发 reply_template 这一条：prepare_*/execute_plan 之后不要再发第二条状态汇报、参数明细（目标机 / env / compose_args / 步骤明细 / 计划字段）、过程复述或重复回执——结构化字段是给程序与 OPS 审批页（执行计划详情）消费的，不是给房间播报用的（2026-09-28 实测：回执之后又自组一条含 目标机+步骤参数+关键点 的消息）",
+    "execute_plan 默认异步：返回 accepted=true 的受理回执（带 job_id）后，只把受理回执发到房间并结束本轮——禁止调用 ops.wait_job 或反复轮询 ops.get_job_status 等待结果（会把一轮对话拖到数分钟）；只有用户询问进度或收到完成通知时才用 ops.get_job_status(job_id) 查询，并把 job.result.reply_template 原样发到房间（同样只发一条）",
 ]
 
 # ──────────────────────────────────────────────────────────────
@@ -212,7 +213,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 5,
                 "tool": "ops.approval.execute_plan",
-                "purpose": "审批人回复「批准 <短语>」后立即执行",
+                "purpose": "审批人回复「批准 <短语>」后立即执行（默认异步：拿到受理回执后只发这一条并结束本轮，不要 wait_job/轮询）",
                 "args_hint": {
                     "plan_id": "<prepare_plan 返回>",
                     "short_code": "<审批消息里的完整短语>",
@@ -295,7 +296,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 4,
                 "tool": "ops.approval.execute_plan",
-                "purpose": "批准后立即执行",
+                "purpose": "批准后立即执行（默认异步：拿到受理回执后只发这一条并结束本轮，不要 wait_job/轮询）",
                 "args_hint": {"plan_id": "<prepare 返回>", "short_code": "<审批短语>", "room_id": "<房间>", "approver_matrix_id": "<审批人>"},
             },
         ],
@@ -333,7 +334,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 4,
                 "tool": "ops.approval.execute_plan",
-                "purpose": "批准后立即执行（pull → up -d 重建容器，env 在重建时插值生效）",
+                "purpose": "批准后立即执行（pull → up -d 重建容器，env 在重建时插值生效；默认异步：拿到受理回执后只发这一条并结束本轮，不要 wait_job/轮询）",
                 "args_hint": {"plan_id": "<prepare 返回>", "short_code": "<审批短语>", "room_id": "<房间>", "approver_matrix_id": "<审批人>"},
             },
         ],
@@ -390,7 +391,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 4,
                 "tool": "ops.approval.execute_plan",
-                "purpose": "批准后立即执行（拉取入库 → 回填 package_name → 发布）",
+                "purpose": "批准后立即执行（拉取入库 → 回填 package_name → 发布；默认异步：拿到受理回执后只发这一条并结束本轮，不要 wait_job/轮询）",
                 "args_hint": {"plan_id": "<prepare 返回>", "short_code": "<审批短语>", "room_id": "<房间>", "approver_matrix_id": "<审批人>"},
             },
         ],
@@ -459,7 +460,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 5,
                 "tool": "ops.approval.execute_plan",
-                "purpose": "批准后执行：每台独立六段式，汇报切换结果",
+                "purpose": "批准后执行：每台独立六段式，汇报切换结果（默认异步：拿到受理回执后只发这一条并结束本轮，不要 wait_job/轮询）",
                 "args_hint": {
                     "plan_id": "<prepare 返回>",
                     "short_code": "<审批消息完整短语>",
@@ -541,7 +542,7 @@ FLOW_GUIDES: dict[str, dict[str, Any]] = {
             {
                 "n": 5,
                 "tool": "ops.approval.execute_plan",
-                "purpose": "批准后执行，汇报 www.sh 结果与 front_version",
+                "purpose": "批准后执行，汇报 www.sh 结果与 front_version（默认异步：拿到受理回执后只发这一条并结束本轮，不要 wait_job/轮询）",
                 "args_hint": {
                     "plan_id": "<prepare 返回>",
                     "short_code": "<审批短语>",

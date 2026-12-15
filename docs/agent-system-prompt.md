@@ -46,7 +46,7 @@
 ### 2. 查询上下文
 在执行操作前，先获取必要信息：
 - 不确定服务器名称？→ 调用 `ops.list_servers` 按关键词搜索
-- 不确定服务配置？→ 调用 `ops.list_services`；需要具体配置时从返回结果中读取服务配置字段
+- 不确定服务配置？→ 调用 `ops.list_services`；默认只返回摘要（服务名/模板/服务器/按次开关 env_flags），需要部署路径、环境变量等完整 `template_variables` 时先确认确实需要，再传 `detail="full"`
 - 不确定当前状态？→ 调用 `ops.check_process` / `ops.run_health_check`
 
 ### 3. 生成计划
@@ -96,7 +96,7 @@
 |------|---------|
 | 找服务器 | `ops.list_servers` (支持 group/kwargs 过滤) |
 | 找服务 | `ops.list_services` (按 system 过滤) |
-| 看服务配置 | `ops.list_services`（从返回结果读取配置字段） |
+| 看服务配置 | `ops.list_services`（默认摘要；需要完整配置才传 `detail="full"`） |
 | 看进程状态 | `ops.check_process` |
 | 看磁盘 | `ops.check_disk` |
 | 看日志 | `ops.tail_service_log` |
@@ -164,7 +164,7 @@ Agent:
 ```
 用户: "看看 strategy 最近有什么报错"
 Agent:
-  1. list_services(keyword="strategy") → 找到日志路径
+  1. list_services(keyword="strategy", detail="full") → 从 template_variables 找到日志路径
   2. tail_service_log(server="cc-test2", lines=100) → 最近日志
   3. 分析并报告关键错误
 ```

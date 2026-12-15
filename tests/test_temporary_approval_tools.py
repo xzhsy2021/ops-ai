@@ -125,7 +125,7 @@ def test_temporary_access_tool_is_registered():
         "beneficiary_identity", "duration_value", "duration_unit",
         "reason", "allowed_actions",
         "grant_id", "short_code", "revoke_reason",
-        "status", "limit",
+        "status", "limit", "detail",
     ):
         assert field in props, f"temporary_access schema 缺少 {field}"
     assert "operation" in tool.input_schema["required"]
@@ -574,3 +574,57 @@ def test_temporary_access_query_reflects_lifecycle_states(db):
     matched = [item for item in after_revoke["items"] if item["id"] == requested["grant_id"]]
     assert matched, after_revoke["items"]
     assert matched[0]["status"] == "REVOKED"
+
+
+def test_temporary_access_query_summary_default_and_full_detail(db):
+    """query 默认只回摘要字段，detail=full 才回完整授权对象（控制上下文体积）。"""
+    from app.services.tool_adapters.approval_tools import temporary_access
+
+    requested, context = _request_grant(db, message="tool-query-detail")
+    ctx = _ctx(approver_matrix_ids=["@owner:matrix.org"])
+    owner_ctx = _in_same_conversation(context, message="tool-query-detail-approve", sender="@owner:matrix.org")
+    confirmed = temporary_access(
+        args={"operation": "confirm", "message_context": owner_ctx.to_dict(),
+              "grant_id": requested["grant_id"], "short_code": requested["short_code"]},
+        ctx=ctx, db=db,
+    )
+    assert confirmed["ok"] is True and confirmed["status"] == "ACTIVE"
+
+    summary = temporary_access(
+        args={"operation": "query", "message_context": context.to_dict(),
+              "grant_id": requested["grant_id"]},
+        ctx=ctx, db=db,
+    )
+    assert summary["ok"] is True and summary["total"] == 1
+    item = summary["items"][0]
+    for key in ("id", "beneficiary_actor_key", "status", "allowed_actions", "expires_at"):
+        assert key in item, f"摘要缺少关键字段 {key}"
+    assert item["id"] == requested["grant_id"]
+    # 大体积/内部字段默认不下发
+    for heavy in ("authorized_identities", "request_digest", "request_message_id",
+                  "confirmation_message_id", "confirmation_expires_at"):
+        assert heavy not in item, f"摘要不应包含 {heavy}"
+    assert "detail=full" in summary.get("note", "")
+
+    full = temporary_access(
+        args={"operation": "query", "message_context": context.to_dict(),
+              "grant_id": requested["grant_id"], "detail": "full"},
+        ctx=ctx, db=db,
+    )
+    assert full["ok"] is True and full["total"] == 1
+    full_item = full["items"][0]
+    for key in ("authorized_identities", "request_digest", "request_message_id"):
+        assert key in full_item, f"detail=full 缺少完整字段 {key}"
+    assert "note" not in full
+    # 无论摘要还是完整，都不泄露确认码及其哈希
+    assert "confirmation_code_hash" not in str(full)
+    assert "short_code" not in str(summary) and "short_code" not in str(full)
+
+    # 列表查询同样默认摘要
+    listed = temporary_access(
+        args={"operation": "query", "message_context": context.to_dict()},
+        ctx=ctx, db=db,
+    )
+    assert listed["ok"] is True
+    found = [i for i in listed["items"] if i["id"] == requested["grant_id"]]
+    assert found and "authorized_identities" not in found[0]

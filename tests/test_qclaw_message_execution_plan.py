@@ -244,6 +244,8 @@ class TestMessageExecutionPlanFlow:
                     "approver_matrix_id": "@admin:matrix.org",
                     "room_id": room_id,
                     "approval_event_id": _event(f"approve-{suffix}"),
+                    # 同步兼容路径：旧测试断言执行完成后立即拿到完整结果
+                    "mode": "sync",
                 },
                 ctx=ctx,
                 db=db,
@@ -317,6 +319,8 @@ class TestMessageExecutionPlanFlow:
                     "approver_matrix_id": "@admin:matrix.org",
                     "room_id": room_id,
                     "approval_event_id": _event(f"approve-{suffix}"),
+                    # 同步兼容路径：旧测试断言执行完成后立即拿到完整结果
+                    "mode": "sync",
                 },
                 ctx=ctx,
                 db=db,
@@ -404,6 +408,8 @@ class TestMessageExecutionPlanFlow:
                 "approver_matrix_id": "@admin:matrix.org",
                 "room_id": room_id,
                 "approval_event_id": _event(f"approve-{suffix}"),
+                # 同步兼容路径：旧测试断言执行完成后立即拿到完整结果
+                "mode": "sync",
             },
             ctx=ctx,
             db=db,

@@ -19,8 +19,10 @@ import json
 import logging
 import sys
 import time
+from datetime import timezone as _dt_timezone
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     from croniter import croniter  # type: ignore
@@ -44,18 +46,42 @@ log = logging.getLogger("inspection.dispatcher")
 # 工具函数
 # ──────────────────────────────────────────────────────────────────────────
 
-def compute_next_run_at(cron_expr: str, base: Optional[datetime] = None) -> Optional[datetime]:
-    """从 cron 表达式计算下一次执行时间（naive UTC）。"""
+def compute_next_run_at(
+    cron_expr: str,
+    base: Optional[datetime] = None,
+    tz_name: Optional[str] = None,
+) -> Optional[datetime]:
+    """从 cron 表达式计算下一次执行时间（naive UTC）。
+
+    ``cron_expr`` 按 ``tz_name``（schedule.timezone，默认 Asia/Shanghai）的本地时间解释，
+    返回值仍是 naive UTC，与库里 next_run_at / last_run_at 的存储口径一致。
+
+    2026-12-17：croniter 缺失时曾静默降级成“每小时整点”，把每天一次的 daily-vitals
+    放大成 24 次全量 SSH 巡检。现在缺依赖、cron 非法或时区非法一律返回 None，
+    由调用方跳过该 schedule（绝不再兜底高频执行）。
+    """
+    if not croniter:
+        log.error("croniter 未安装，无法解析 cron %r；该 schedule 本轮跳过（不会降级为每小时执行）", cron_expr)
+        return None
     base = base or _utcnow()
-    if croniter is not None:
-        try:
-            itr = croniter(cron_expr, base)
-            return itr.get_next(datetime)
-        except Exception as exc:  # noqa
-            log.warning("croniter failed for %r: %s", cron_expr, exc)
-            return None
-    # fallback: 简单按小时整点对齐
-    return base.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=_dt_timezone.utc)
+    else:
+        base = base.astimezone(_dt_timezone.utc)
+    try:
+        tz = ZoneInfo(tz_name or "Asia/Shanghai")
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        log.warning("invalid schedule timezone %r: %s", tz_name, exc)
+        return None
+    try:
+        itr = croniter(cron_expr, base.astimezone(tz))
+        nxt = itr.get_next(datetime)
+    except Exception as exc:  # noqa
+        log.warning("croniter failed for %r: %s", cron_expr, exc)
+        return None
+    if nxt.tzinfo is None:
+        nxt = nxt.replace(tzinfo=tz)
+    return nxt.astimezone(_dt_timezone.utc).replace(tzinfo=None)
 
 
 def resolve_target_servers_all() -> List[Server]:
@@ -323,6 +349,20 @@ def tick_once() -> List[Dict[str, Any]]:
     db = SessionLocal()
     results: List[Dict[str, Any]] = []
     try:
+        # 2026-12-17：僵尸 RUNNING 以前只在概览页被顺带回收，后台没有巡检页访问时
+        # 永远没人收；这里每轮 tick 主动回收一次（内部有“同域有活跃心跳则不回收”保护）。
+        try:
+            from app.services.inspection_center import reap_stale_inspection_runs
+            reaped = reap_stale_inspection_runs(db)
+            if reaped:
+                log.warning("  reaped %d stale inspection run(s)", len(reaped))
+        except Exception:
+            db.rollback()
+            log.exception("  stale inspection run reaper failed")
+        # 0) 缺 croniter 时绝不执行任何 tier：以前的每小时兜底路径曾放大成全量巡检风暴。
+        if croniter is None:
+            log.error("  croniter 未安装，跳过全部 tier 调度（不会降级为每小时执行）")
+            return results
         now = _utcnow()
         schedules = db.execute(
             select(InspectionTierSchedule).where(InspectionTierSchedule.enabled == True)  # noqa: E712
@@ -330,8 +370,11 @@ def tick_once() -> List[Dict[str, Any]]:
         for sch in schedules:
             # 1) 第一次执行：next_run_at 为空 → 算一次
             if not sch.next_run_at:
-                sch.next_run_at = compute_next_run_at(sch.cron_expression, base=now)
+                sch.next_run_at = compute_next_run_at(sch.cron_expression, base=now, tz_name=sch.timezone)
                 db.commit()
+            # 1.5) 算不出下一次时间（缺 croniter / cron 或时区非法）→ 跳过，不能当作到期执行
+            if not sch.next_run_at:
+                continue
             # 2) 未到期：跳过
             if sch.next_run_at and sch.next_run_at > now:
                 continue
@@ -346,7 +389,7 @@ def tick_once() -> List[Dict[str, Any]]:
             sch.last_status = result.get("status")
             sch.last_error = result.get("error")
             sch.last_run_id = result.get("run_id")
-            sch.next_run_at = compute_next_run_at(sch.cron_expression, base=sch.last_run_at)
+            sch.next_run_at = compute_next_run_at(sch.cron_expression, base=sch.last_run_at, tz_name=sch.timezone)
             db.commit()
             results.append(result)
     finally:

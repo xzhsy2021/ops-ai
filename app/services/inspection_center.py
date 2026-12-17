@@ -298,72 +298,137 @@ def _save_result(db: Session, run: InspectionRun, result: CheckResult) -> Inspec
     return row
 
 
-def _run_remote(server_name: str, command: str, timeout: int = DEFAULT_COMMAND_TIMEOUT_SECONDS) -> Dict[str, Any]:
-    # 命令均在服务端固定定义；禁止调用者拼接任意 shell 片段。
-    from app.domain.inventory import inventory
-    from ssh_client import create_ssh_client
+_LOCAL_SERVER_NAMES = {"local", "__local__", "127.0.0.1", "localhost"}
 
-    if server_name in {"local", "__local__", "127.0.0.1", "localhost"}:
-        import subprocess
-        started = time.time()
-        proc = subprocess.run(command, shell=True, text=True, capture_output=True, timeout=timeout)
-        return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr, "duration_ms": int((time.time() - started) * 1000)}
 
-    srv = inventory.get_server(server_name)
-    if not srv:
-        raise HTTPException(status_code=404, detail=f"Server '{server_name}' not found")
-    ssh = create_ssh_client(srv)
-    if not ssh:
-        raise HTTPException(status_code=503, detail=f"Cannot connect to {server_name}")
-    started = time.time()
-    try:
-        code, out, err = ssh.exec(command, timeout=timeout)
-        # F5 修复：SSH 返回空 stdout 时记录 warning，避免数据采集中断被静默吞掉
-        if not (out or "").strip() and not (err or "").strip():
+class _InspectionRemoteSession:
+    """一次服务器巡检的一条 SSH 连接会话。
+
+    同一台服务器的多个巡检项复用同一条已登录连接依次 exec（每条命令仍是
+    独立 channel、独立超时、独立 exit_code/stdout/stderr），结束时统一断开。
+    某条命令超时或传输异常时主动断开连接，下一项按原路径重新建连，
+    保持原有逐项失败隔离语义，仅减少正常路径上的登录次数。
+    """
+
+    def __init__(self, server_name: str):
+        self.server_name = server_name
+        self.ssh = None
+        self.is_local = server_name in _LOCAL_SERVER_NAMES
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def close(self):
+        ssh = self.ssh
+        self.ssh = None
+        if ssh is not None:
             try:
-                import logging
-                logging.getLogger("ops_ai.inspection").warning(
-                    "[inspection] empty output: server=%s command_prefix=%r duration_ms=%d",
-                    server_name, command[:120], int((time.time() - started) * 1000),
-                )
+                ssh.close()
             except Exception:
                 pass
-        return {"exit_code": code, "stdout": out or "", "stderr": err or "", "duration_ms": int((time.time() - started) * 1000)}
-    finally:
+
+    def _ensure_connected(self):
+        if self.is_local or self.ssh is not None:
+            return
+        from app.domain.inventory import inventory
+        from ssh_client import create_ssh_client
+
+        srv = inventory.get_server(self.server_name)
+        if not srv:
+            raise HTTPException(status_code=404, detail=f"Server '{self.server_name}' not found")
+        ssh = create_ssh_client(srv)
+        if not ssh:
+            raise HTTPException(status_code=503, detail=f"Cannot connect to {self.server_name}")
+        self.ssh = ssh
+
+    def run(self, command: str, timeout: int = DEFAULT_COMMAND_TIMEOUT_SECONDS) -> Dict[str, Any]:
+        if self.is_local:
+            import subprocess
+            started = time.time()
+            proc = subprocess.run(command, shell=True, text=True, capture_output=True, timeout=timeout)
+            return {"exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr, "duration_ms": int((time.time() - started) * 1000)}
+
+        self._ensure_connected()
+        started = time.time()
         try:
-            ssh.close()
-        except Exception:
-            pass
+            code, out, err = self.ssh.exec(command, timeout=timeout)
+            # F5 修复：SSH 返回空 stdout 时记录 warning，避免数据采集中断被静默吞掉
+            if not (out or "").strip() and not (err or "").strip():
+                try:
+                    import logging
+                    logging.getLogger("ops_ai.inspection").warning(
+                        "[inspection] empty output: server=%s command_prefix=%r duration_ms=%d",
+                        self.server_name, command[:120], int((time.time() - started) * 1000),
+                    )
+                except Exception:
+                    pass
+            return {"exit_code": code, "stdout": out or "", "stderr": err or "", "duration_ms": int((time.time() - started) * 1000)}
+        except BaseException:
+            # 超时/传输异常后该连接上的远端命令可能仍在运行，主动断开连接，
+            # 下一条巡检项按原路径重新建连，避免复用状态不明的连接。
+            self.close()
+            raise
+
+
+def _run_remote(server_name: str, command: str, timeout: int = DEFAULT_COMMAND_TIMEOUT_SECONDS) -> Dict[str, Any]:
+    # 命令均在服务端固定定义；禁止调用者拼接任意 shell 片段。
+    with _InspectionRemoteSession(server_name) as session:
+        return session.run(command, timeout=timeout)
+
+
+def _evaluate_remote_result(
+    category: str, item_code: str, item_name: str, command: str, analyze, result: Dict[str, Any], thresholds: Optional[Dict[str, Any]] = None,
+) -> CheckResult:
+    """把一次命令执行结果（stdout/stderr/exit_code）交给分析器，生成 CheckResult。"""
+    output = f"$ {command}\nexit={result.get('exit_code')} duration_ms={result.get('duration_ms')}\n{result.get('stdout') or ''}\n{result.get('stderr') or ''}"
+    try:
+        import inspect
+        sig = inspect.signature(analyze)
+        if "thresholds" in sig.parameters:
+            analyze_result = analyze(result.get("stdout") or "", result.get("stderr") or "", result.get("exit_code"), thresholds)
+        else:
+            analyze_result = analyze(result.get("stdout") or "", result.get("stderr") or "", result.get("exit_code"))
+    except TypeError:
+        # Backward compatibility: analyzer without thresholds param
+        analyze_result = analyze(result.get("stdout") or "", result.get("stderr") or "", result.get("exit_code"))
+    # Support both 4-tuple (old) and 5-tuple (new with parsed_facts)
+    if len(analyze_result) == 5:
+        risk_level, status, message, suggestion, parsed_facts = analyze_result
+    else:
+        risk_level, status, message, suggestion = analyze_result
+        parsed_facts = None
+    return CheckResult(category, item_code, item_name, status, risk_level, message, suggestion, output, command, "COMMAND", parsed_facts)
+
+
+def _remote_failure_result(category: str, item_code: str, item_name: str, command: str, exc: BaseException) -> CheckResult:
+    """单条巡检命令超时/异常时的 ERROR 结果（与旧 _remote_check 的文案保持一致）。"""
+    if isinstance(exc, TimeoutError):
+        return CheckResult(category, item_code, item_name, "ERROR", "MEDIUM", f"巡检项执行超时：{exc}", "缩小巡检范围或提高命令超时时间；确认服务器响应和 SSH 连接稳定。", str(exc), command)
+    message = str(exc)
+    if "timed out" in message.lower() or "timeout" in message.lower():
+        return CheckResult(category, item_code, item_name, "ERROR", "MEDIUM", f"巡检项执行超时：{exc}", "缩小巡检范围或提高命令超时时间；确认服务器响应和 SSH 连接稳定。", str(exc), command)
+    return CheckResult(category, item_code, item_name, "ERROR", "MEDIUM", f"巡检项执行失败：{exc}", "检查服务器连接、认证凭据与命令兼容性。", str(exc), command)
 
 
 def _remote_check(server_name: str, category: str, item_code: str, item_name: str, command: str, analyze, timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS, thresholds: Optional[Dict[str, Any]] = None) -> CheckResult:
     try:
         result = _run_remote(server_name, command, timeout=timeout_seconds)
-        output = f"$ {command}\nexit={result.get('exit_code')} duration_ms={result.get('duration_ms')}\n{result.get('stdout') or ''}\n{result.get('stderr') or ''}"
-        try:
-            import inspect
-            sig = inspect.signature(analyze)
-            if "thresholds" in sig.parameters:
-                analyze_result = analyze(result.get("stdout") or "", result.get("stderr") or "", result.get("exit_code"), thresholds)
-            else:
-                analyze_result = analyze(result.get("stdout") or "", result.get("stderr") or "", result.get("exit_code"))
-        except TypeError:
-            # Backward compatibility: analyzer without thresholds param
-            analyze_result = analyze(result.get("stdout") or "", result.get("stderr") or "", result.get("exit_code"))
-        # Support both 4-tuple (old) and 5-tuple (new with parsed_facts)
-        if len(analyze_result) == 5:
-            risk_level, status, message, suggestion, parsed_facts = analyze_result
-        else:
-            risk_level, status, message, suggestion = analyze_result
-            parsed_facts = None
-        return CheckResult(category, item_code, item_name, status, risk_level, message, suggestion, output, command, "COMMAND", parsed_facts)
-    except TimeoutError as exc:
-        return CheckResult(category, item_code, item_name, "ERROR", "MEDIUM", f"巡检项执行超时：{exc}", "缩小巡检范围或提高命令超时时间；确认服务器响应和 SSH 连接稳定。", str(exc), command)
+        return _evaluate_remote_result(category, item_code, item_name, command, analyze, result, thresholds)
     except Exception as exc:
-        message = str(exc)
-        if "timed out" in message.lower() or "timeout" in message.lower():
-            return CheckResult(category, item_code, item_name, "ERROR", "MEDIUM", f"巡检项执行超时：{exc}", "缩小巡检范围或提高命令超时时间；确认服务器响应和 SSH 连接稳定。", str(exc), command)
-        return CheckResult(category, item_code, item_name, "ERROR", "MEDIUM", f"巡检项执行失败：{exc}", "检查服务器连接、认证凭据与命令兼容性。", str(exc), command)
+        return _remote_failure_result(category, item_code, item_name, command, exc)
+
+
+def _session_remote_check(session: _InspectionRemoteSession, spec: Dict[str, Any], timeout_seconds: int, thresholds: Optional[Dict[str, Any]] = None) -> CheckResult:
+    """在已建立的巡检连接上执行单个巡检项命令并分析结果（不新建 SSH 登录）。"""
+    try:
+        result = session.run(spec["command"], timeout=timeout_seconds)
+        return _evaluate_remote_result(spec["category"], spec["item_code"], spec["item_name"], spec["command"], spec["analyze"], result, thresholds)
+    except Exception as exc:
+        return _remote_failure_result(spec["category"], spec["item_code"], spec["item_name"], spec["command"], exc)
 
 
 
@@ -4677,22 +4742,26 @@ def execute_server_inspection_run(
         run.updated_at = _now()
         db.commit()
         specs = _rule_execution_specs(db, scope_type=SERVER_SCOPE, categories=cats)
-        for spec in specs:
-            elapsed = time.monotonic() - started_monotonic
-            if elapsed > run_timeout:
-                _append_progress(db, run, CheckResult("SYSTEM", "SERVER_INSPECTION_TIMEOUT", "服务器巡检总超时", "ERROR", "MEDIUM", f"单服务器巡检超过 {run_timeout} 秒，剩余步骤已停止。", "可减少巡检分类、降低批量并发或提高单服务器总超时。", f"elapsed={elapsed:.1f}s timeout={run_timeout}s", source_type="TIMEOUT"))
-                run.status = "PARTIAL_SUCCESS"
-                run.summary = f"巡检部分完成：单服务器巡检超过 {run_timeout} 秒。"
-                run.finished_at = _now()
-                run.updated_at = _now()
-                db.commit()
-                return inspection_run_detail(db, run_id)
-            step = _start_progress_item(db, run, category=spec["category"], item_code=spec["item_code"], item_name=spec["item_name"], command=spec["command"])
-            if spec.get("blocked_reason"):
-                result = _blocked_rule_result(spec)
-            else:
-                result = _remote_check(sid, spec["category"], spec["item_code"], spec["item_name"], spec["command"], spec["analyze"], timeout_seconds=cmd_timeout, thresholds=thresholds)
-            _finish_progress_item(db, run, step, result)
+        # 同一次巡检的所有巡检项复用同一条 SSH 登录连接（每项仍是独立 exec），
+        # 巡检结束/提前返回/异常时由 with 统一关闭；单条命令超时或异常后
+        # _InspectionRemoteSession 会断开连接，下一项自动重新建连。
+        with _InspectionRemoteSession(sid) as session:
+            for spec in specs:
+                elapsed = time.monotonic() - started_monotonic
+                if elapsed > run_timeout:
+                    _append_progress(db, run, CheckResult("SYSTEM", "SERVER_INSPECTION_TIMEOUT", "服务器巡检总超时", "ERROR", "MEDIUM", f"单服务器巡检超过 {run_timeout} 秒，剩余步骤已停止。", "可减少巡检分类、降低批量并发或提高单服务器总超时。", f"elapsed={elapsed:.1f}s timeout={run_timeout}s", source_type="TIMEOUT"))
+                    run.status = "PARTIAL_SUCCESS"
+                    run.summary = f"巡检部分完成：单服务器巡检超过 {run_timeout} 秒。"
+                    run.finished_at = _now()
+                    run.updated_at = _now()
+                    db.commit()
+                    return inspection_run_detail(db, run_id)
+                step = _start_progress_item(db, run, category=spec["category"], item_code=spec["item_code"], item_name=spec["item_name"], command=spec["command"])
+                if spec.get("blocked_reason"):
+                    result = _blocked_rule_result(spec)
+                else:
+                    result = _session_remote_check(session, spec, timeout_seconds=cmd_timeout, thresholds=thresholds)
+                _finish_progress_item(db, run, step, result)
         run = _finalize_run(db, run)
     except Exception as exc:
         try:

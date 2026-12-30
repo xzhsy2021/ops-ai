@@ -80,10 +80,9 @@ export function EmptyState({ title, description }: { title: string; description?
 
 export function StatusBadge({ value, label }: { value: string; label?: string }) {
   const normalized = (value || '').toLowerCase()
-  const tone = ['success', 'completed', 'ready', 'approved', 'ok', 'online'].includes(normalized) ? 'success'
+  const tone = ['success', 'completed', 'ready', 'approved', 'ok', 'online', 'succeeded', 'delivered'].includes(normalized) ? 'success'
     : ['failed', 'error', 'cancelled', 'offline', 'high'].includes(normalized) ? 'danger'
-    : ['partial_failed'].includes(normalized) ? 'warning'
-    : ['running', 'pending_approval', 'paused', 'warning', 'medium'].includes(normalized) ? 'warning'
+    : ['partial_failed', 'partial', 'running', 'pending_approval', 'paused', 'warning', 'medium', 'pending', 'queued', 'cancelling', 'waiting_external', 'in_flight'].includes(normalized) ? 'warning'
     : 'neutral'
   return <span className={`status-badge status-badge--${tone}`}>{label || value || '-'}</span>
 }

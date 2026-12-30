@@ -657,6 +657,16 @@ export const inspection = {
   getRunRawOutput: (runId: string) => api.get(`/inspection/runs/${encodeURIComponent(runId)}/raw-output`),
 }
 
+export const workflow = {
+  definitions: () => api.get('/workflows/definitions'),
+  runs: (params?: { status?: string; workflow_key?: string; limit?: number; offset?: number }) => api.get('/workflows/runs', { params }),
+  run: (runId: string) => api.get(`/workflows/runs/${encodeURIComponent(runId)}`),
+  startDailyVitals: (data: { report_date?: string; idempotency_key?: string; rerun_of?: string; reason?: string }) => api.post('/workflows/daily-vitals/runs', data),
+  cancelRun: (runId: string, data?: { reason?: string }) => api.post(`/workflows/runs/${encodeURIComponent(runId)}/cancel`, data || {}),
+  // Outbox claim/ack/fail are intentionally not exposed in the UI: they belong to the external delivery consumer (OpenClaw).
+  outbox: (params?: { status?: string; destination?: string; run_id?: string; limit?: number; offset?: number }) => api.get('/workflows/outbox', { params }),
+}
+
 export const mcpAi = {
   tools: (params?: { category?: string; risk?: string; include_schema?: boolean; limit?: number; cursor?: number }) => api.get('/tools', { params }),
   toolDetail: (name: string) => api.get(`/tools/detail/${encodeURIComponent(name)}`),

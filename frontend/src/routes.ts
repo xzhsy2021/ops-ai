@@ -12,6 +12,7 @@ import {
   Rocket,
   ServerCog,
   ShieldCheck,
+  Workflow,
   Wrench,
 } from 'lucide-react'
 
@@ -29,6 +30,7 @@ export const ROUTES = {
   servers: '/servers',
   files: '/files',
   pipelines: '/pipelines',
+  workflows: '/workflows',
   maintenance: '/maintenance',
   sqlQuery: '/sql-query',
   audit: '/audit',
@@ -65,6 +67,7 @@ export const NAV_LINKS: NavItem[] = [
   { path: ROUTES.servers, label: '服务器', icon: ServerCog, desc: '资产、终端与文件' },
   { path: ROUTES.files, label: '文件', icon: Files, desc: '本地发布包管理' },
   { path: ROUTES.pipelines, label: '流程', icon: GitBranch, desc: '部署流程编排' },
+  { path: ROUTES.workflows, label: '工作流', icon: Workflow, desc: '持久化巡检工作流与通知投递' },
   { path: ROUTES.maintenance, label: '维护', icon: Wrench, desc: '系统备份与运行维护', minRole: 'admin' },
   { path: ROUTES.audit, label: '审计', icon: ClipboardCheck, desc: '操作审计与导出', minRole: 'admin' },
   { path: ROUTES.reports, label: '报告', icon: FileText, desc: '诊断、发布与链路报告' },
@@ -86,6 +89,7 @@ export const SPA_PAGE_ROUTES: AppRoute[] = [
   ROUTES.servers,
   ROUTES.files,
   ROUTES.pipelines,
+  ROUTES.workflows,
   ROUTES.maintenance,
   ROUTES.sqlQuery,
   ROUTES.audit,

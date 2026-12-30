@@ -26,6 +26,7 @@ const ServerListPage = lazy(() => import('./pages/ServerListPage'))
 const ServerDetailPage = lazy(() => import('./pages/ServerDetailPage'))
 const FileCenterPage = lazy(() => import('./pages/FileCenterPage'))
 const PipelinePage = lazy(() => import('./pages/PipelinePage'))
+const WorkflowPage = lazy(() => import('./pages/WorkflowPage'))
 const AdminMaintenancePage = lazy(() => import('./pages/AdminMaintenancePage'))
 const TaskCenterPage = lazy(() => import('./pages/TaskCenterPage'))
 const AuditLogPage = lazy(() => import('./pages/AuditLogPage'))
@@ -568,6 +569,7 @@ function App() {
                   <Route path={`${ROUTES.servers}/:name`} element={requireAuth(<ServerDetailPage />)} />
                   <Route path={ROUTES.files} element={requireAuth(<FileCenterPage />)} />
                   <Route path={ROUTES.pipelines} element={requireAuth(<PipelinePage />)} />
+                  <Route path={ROUTES.workflows} element={requireAuth(<WorkflowPage />)} />
                   <Route path={ROUTES.maintenance} element={requireAuth(hasMinRole('admin') ? <AdminMaintenancePage /> : <NotFoundPage />)} />
                   <Route path={ROUTES.sqlQuery} element={<Navigate to={`${ROUTES.database}?tab=query`} replace />} />
                   <Route path={ROUTES.audit} element={requireAuth(hasMinRole('admin') ? <AuditLogPage /> : <NotFoundPage />)} />

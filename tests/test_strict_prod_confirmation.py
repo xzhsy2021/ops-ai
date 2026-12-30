@@ -61,18 +61,18 @@ def _seed_env(db, env="prod", server_ids=("prod-host-1",)):
     return row
 
 
-def _steps():
+def _steps(targets=("prod-host-1",)):
     return [
         {
             "step_key": "release",
             "action_type": "RELEASE",
-            "parameters": {"targets": ["prod-host-1"]},
+            "parameters": {"targets": list(targets)},
             "dependencies": [],
         }
     ]
 
 
-def _prepare_plan(db, suffix="a", environment="prod", targets=("prod-host-1",)):
+def _prepare_plan(db, suffix="a", environment="prod", targets=("prod-host-1",), step_targets=None):
     service = ExecutionPlanService(db)
     return service, service.prepare(
         room_id=f"!room-{suffix}:x",
@@ -82,7 +82,7 @@ def _prepare_plan(db, suffix="a", environment="prod", targets=("prod-host-1",)):
         service_name=None,
         environment=environment,
         targets=list(targets),
-        steps=_steps(),
+        steps=_steps(step_targets if step_targets is not None else targets),
         policy={},
         routing_config_revision=f"rev-{suffix}",
         routing_ticket_digest=f"digest-{suffix}",
@@ -159,7 +159,8 @@ def test_lone_clause_is_not_enough(db):
 def test_test_env_needs_no_clause(db):
     _seed_env(db, env="test", server_ids=("test-host-1",))
     service, (plan, short_code) = _prepare_plan(
-        db, suffix="e", environment="test", targets=("test-host-1",)
+        db, suffix="e", environment="test", targets=("test-host-1",),
+        step_targets=("test-host-1",),
     )
 
     result = service.consume(

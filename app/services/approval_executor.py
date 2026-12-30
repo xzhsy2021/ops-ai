@@ -25,6 +25,8 @@ from sqlalchemy.orm import Session
 
 from app.db.models import AiActionApproval, OperationJob
 
+from app.services.kernel_security import KERNEL_ACTION_TYPES as KERNEL_ACTIONS
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -193,8 +195,29 @@ class ApprovalExecutor:
             return self._execute_file_upload(approval, payload)
         elif action_type == "EXEC_REMOTE":
             return self._execute_exec_remote(approval, payload)
+        elif str(action_type or "").strip().upper() in KERNEL_ACTIONS:
+            return self._execute_kernel_remediation(approval, payload)
         else:
             raise ValueError(f"未知的操作类型: {action_type}")
+
+    def _execute_kernel_remediation(self, approval, payload: dict) -> dict[str, Any]:
+        """Execute a human-approved Dirty Wrap kernel action on the approved targets."""
+        from app.services.kernel_remediation import (
+            assert_independent_kernel_approval,
+            execute_kernel_action,
+            record_kernel_exception,
+        )
+
+        assert_independent_kernel_approval(approval)
+        action_type = str(approval.action_type or "").strip().upper()
+        params = dict(payload.get("action_parameters") or {})
+        targets = list(payload.get("targets") or [])
+        if action_type == "KERNEL_EXCEPTION":
+            return record_kernel_exception(self.db, approval.approved_by or "", {**params, "targets": targets})
+        return execute_kernel_action(
+            self.db, action_type, params, targets,
+            operator=approval.approved_by or "", approval_id=approval.id,
+        )
 
     # ── 发布执行 ──
 

@@ -241,9 +241,12 @@ DAILY_OPS_TOOL_NAMES = frozenset({
     # 只读查询 / 与既有白名单工具同类的日常接口补充（保持 daily_ops 精简 ≤80）：
     "ops.wait_job",
     "ops.inspection.run_security_daily",
+    "ops.inspection.run_daily_vitals",
     "ops.log.find_patterns",
     "ops.security_report.summarize",
     "ops.security_report.get_daily_report",
+    "ops.kernel.assess_servers",
+    "ops.kernel.list_exceptions",
 })
 
 
@@ -851,7 +854,7 @@ def ensure_builtin_registered():
     with _builtin_lock:
         if _builtin_registered:
             return registry
-        from app.services.tool_adapters import deploy_tools, file_tools, file_transfer_tools, server_tools, audit_tools, capability_tools, diagnostic_tools, backup_tools, job_tools, report_tools, db_tools, inspection_tools, risk_tools, log_tools, connection_tools, ssh_key_tools, pipeline_tools, approval_tools, help_tools, remote_exec_tools, security_report_tools, matrix_tools, agent_context_tools  # noqa: F401
+        from app.services.tool_adapters import deploy_tools, file_tools, file_transfer_tools, server_tools, audit_tools, capability_tools, diagnostic_tools, backup_tools, job_tools, report_tools, db_tools, inspection_tools, risk_tools, log_tools, connection_tools, ssh_key_tools, pipeline_tools, approval_tools, help_tools, remote_exec_tools, security_report_tools, matrix_tools, agent_context_tools, kernel_tools, workflow_tools  # noqa: F401
         _builtin_registered = True
         registry.invalidate_capability_cache()
         return registry

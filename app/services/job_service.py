@@ -164,9 +164,10 @@ def create_tool_job(
     arguments: Dict[str, Any],
     ctx: ToolContext,
     policy_result: Dict[str, Any],
+    job_id: str | None = None,
 ) -> Dict[str, Any]:
     job = OperationJob(
-        id=uuid.uuid4().hex,
+        id=job_id or uuid.uuid4().hex,
         job_type="mcp_tool",
         source=_source_from_ctx(ctx),
         source_tool=getattr(tool_def, "name", ""),
@@ -199,8 +200,9 @@ def enqueue_tool_job(
     ctx: ToolContext,
     policy_result: Dict[str, Any],
     auto_start: bool = True,
+    job_id: str | None = None,
 ) -> Dict[str, Any]:
-    job = create_tool_job(db, tool_def=tool_def, arguments=arguments, ctx=ctx, policy_result=policy_result)
+    job = create_tool_job(db, tool_def=tool_def, arguments=arguments, ctx=ctx, policy_result=policy_result, job_id=job_id)
     if auto_start:
         start_job_worker(job["id"])
     return job
@@ -252,7 +254,23 @@ def _execute_tool_job(job_id: str) -> None:
             return
         if job.status not in {"queued", "retrying"}:
             return
-        _set_job_status(db, job_id, status="running", progress=10, worker_id=worker_id, started=True)
+        # 原子领取：两个线程/进程同时被唤醒时只有一个能把 queued/retrying 改成 running。
+        # FakeDB（审计韧性单测）没有 execute，回退到旧的无条件路径。
+        if hasattr(db, "execute") and hasattr(OperationJob, "__table__"):
+            from sqlalchemy import update as _sa_update
+            now = _now()
+            claimed = db.execute(
+                _sa_update(OperationJob)
+                .where(OperationJob.id == job_id, OperationJob.status.in_(["queued", "retrying"]))
+                .values(status="running", progress=10, worker_id=worker_id, started_at=now, updated_at=now)
+            )
+            db.commit()
+            if getattr(claimed, "rowcount", 0) != 1:
+                return
+            db.expire_all()
+        else:
+            _set_job_status(db, job_id, status="running", progress=10, worker_id=worker_id, started=True)
+        job = db.query(OperationJob).filter(OperationJob.id == job_id).first()
         request = job.request_json or {}
         tool_name = str(request.get("tool") or job.source_tool or "")
         args = dict(request.get("arguments") or {})

@@ -27,6 +27,13 @@ _ACTION_VERBS: dict[str, str] = {
     "PACKAGE_CLEANUP": "包清理",
     "MATRIX_PULL": "拉取附件",
     "EXEC_REMOTE": "远程命令",
+    "TLS_MITIGATE": "TLS缓解",
+    "KERNEL_INSTALL": "内核安装",
+    "HOST_REBOOT": "主机重启",
+    "KERNEL_VERIFY": "内核验证",
+    "KERNEL_ROLLBACK": "内核回滚",
+    "MITIGATION_REMOVE": "移除TLS缓解",
+    "KERNEL_EXCEPTION": "内核例外登记",
 }
 
 _MAX_VERBS = 3  # 动作过多时截断，保持短语可读

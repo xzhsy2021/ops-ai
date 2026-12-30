@@ -110,13 +110,40 @@ echo "--- 失败登录 (最近10条) ---"
 grep -h '^type=USER_LOGIN' /var/log/audit/audit.log* 2>/dev/null | grep 'res=failed' \
   | tail -10 | sed -E 's/.*addr=([^ ]+).*/  \1/' | head -10 || echo "  无"
 echo
-echo "### 2. 今日登录失败次数: $(grep -h '^type=USER_LOGIN' /var/log/audit/audit.log* 2>/dev/null | grep -c 'res=failed')"
+# 2026-12-17 修复: 原命令 grep 整个 audit.log* 且无日期过滤, 统计的是日志全量
+# 累计值(实测 T1-T2 523,402 实为 11 天存量, 每日仅 +2), 却被当作"今日"用于风险定级。
+# 改为按当日窗口取数, 并同时输出累计值供对照, 二者分开标注。
+fail_today="0"
+fail_window="unknown"
+if command -v ausearch >/dev/null 2>&1; then
+  fail_today=$(timeout 20 ausearch -ts today -m USER_LOGIN --success no 2>/dev/null | grep -c 'type=USER_LOGIN' || true)
+  fail_window="ausearch -ts today (当日 00:00 起)"
+else
+  fail_today=$(awk -v d="$(date '+%Y-%m-%d')" 'index($0,d)==1 && /Failed password/{c++} END{print c+0}' /var/log/auth.log 2>/dev/null || echo 0)
+  fail_window="auth.log 当日行首日期匹配 Failed password"
+fi
+fail_cum=$(grep -h '^type=USER_LOGIN' /var/log/audit/audit.log* 2>/dev/null | grep -c 'res=failed' || true)
+echo "### 2. 今日登录失败次数: ${fail_today}"
+echo "  - 统计窗口: ${fail_window}"
+echo "  - 历史累计(audit.log* 全量, 仅对照不可用于今日定级): ${fail_cum}"
 echo
 echo "### 3. 今日账户变更"
 timeout 8 ausearch -ts today -m ADD_USER,DEL_USER,ADD_GROUP,DEL_GROUP,CHUSER_ID,CHGRP_ID,USER_CHAUTHTOK 2>/dev/null | tail -20 || echo "无记录"
 echo
+# 2026-12-17 修复: 原 sed 范围把 "Banned IP list:" 标题行一起输出, 且实际 IP 在
+# 同一行的制表符之后, 解析器按整段正则抠 IP 会全部落空 -> 81 台恒为 0, 无法区分
+# "真无封禁" 与 "服务未运行/未安装"。改为显式输出服务状态 + 单行 IP 列表。
 echo "### 4. 当前被 fail2ban 封禁的 IP"
-timeout 5 fail2ban-client status sshd 2>/dev/null | sed -n '/Banned IP list/,+1p' || echo "无封禁"
+if command -v fail2ban-client >/dev/null 2>&1; then
+  if timeout 5 fail2ban-client ping >/dev/null 2>&1; then
+    echo "  - 服务: running"
+    timeout 5 fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Banned IP list/{b=$2} /Currently banned:/{c=$2} END{gsub(/^[ \t]+|[ \t]+$/,"",b); gsub(/[^0-9]/,"",c); print "  - Banned IP list: " b; print "  - Currently banned: " (c==""?"0":c)}'
+  else
+    echo "  - 服务: not-running"
+  fi
+else
+  echo "  - 服务: not-installed"
+fi
 echo
 echo "### 5. 系统负载"
 uptime
@@ -250,20 +277,38 @@ def parse_daily_markdown(md: str) -> List[Dict[str, Any]]:
         })
 
     # 2. 登录失败次数
+    # 2026-12-17 修复: 旧实现用 re.search 抓段落里第一个数字。改造后段落里同时有
+    # 「今日」与「历史累计」「当前封禁」等数字, 抓第一个数字在字段顺序变化时会串味。
+    # 改为按标签精确取值; 取不到今日值时才回退到首个数字(兼容旧格式)。
     body = plain(sections.get("2", ""))
     failures = 0
-    m = re.search(r"(\d+)\s*(?:次)?", body)
+    failures_cum = None
+    m = re.search(r"今日登录失败次数\s*[:：]\s*(\d+)", body)
     if m:
+        failures = int(m.group(1))
+    else:
+        legacy = re.search(r"(\d+)", body)
+        if legacy:
+            try:
+                failures = int(legacy.group(1))
+            except ValueError:
+                failures = 0
+    mc = re.search(r"历史累计[^:：]*[:：]\s*(\d+)", body)
+    if mc:
         try:
-            failures = int(m.group(1))
+            failures_cum = int(mc.group(1))
         except ValueError:
-            failures = 0
-    items.append({
+            failures_cum = None
+    item2 = {
         "kind": "login_failures",
         "title": "今日登录失败次数",
         "count": failures,
         "detail": body[:500] or f"{failures} 次",
-    })
+    }
+    if failures_cum is not None:
+        # 仅作对照展示, 不参与风险定级(count 才是今日值)
+        item2["count_cumulative"] = failures_cum
+    items.append(item2)
 
     # 3. 账户变更
     body = plain(sections.get("3", ""))
@@ -295,13 +340,30 @@ def parse_daily_markdown(md: str) -> List[Dict[str, Any]]:
             )
     banned_ips = list(dict.fromkeys(
         re.findall(rf"{ipv4}|{ipv6}", body)))  # 去重保序
-    items.append({
+    # 2026-12-17 修复: 旧实现把「服务未运行/未安装」也记成 "封禁 0 个", 二者
+    # 在结果上完全不可区分。这里显式带出 service_state, 空列表不再等价于"安全"。
+    f2b_state = "unknown"
+    ms = re.search(r"服务\s*[:：]\s*(running|not-running|not-installed)", body)
+    if ms:
+        f2b_state = ms.group(1)
+    currently = None
+    mcur = re.search(r"Currently banned\s*[:：]\s*(\d+)", body)
+    if mcur:
+        try:
+            currently = int(mcur.group(1))
+        except ValueError:
+            currently = None
+    item4 = {
         "kind": "fail2ban_bans",
         "title": f"fail2ban 封禁 IP（{len(banned_ips)} 个）",
         "count": len(banned_ips),
         "ips": banned_ips,
         "detail": "\n".join(banned_ips) if banned_ips else "无",
-    })
+        "service_state": f2b_state,
+    }
+    if currently is not None:
+        item4["currently_banned"] = currently
+    items.append(item4)
 
     # 5. 系统负载
     body = plain(sections.get("5", ""))
@@ -463,13 +525,60 @@ def _risk_objects(server: Dict[str, Any], report_date: str, items: List[Dict[str
     return rows
 
 
+def read_daily_markdown_via(run_command, report_date: str,
+                            timeout: int = 60) -> Dict[str, Any]:
+    """在已建立的巡检会话上执行安全日报采集命令（不新建 SSH 连接）。
+
+    ``run_command(command, timeout=...)`` 返回 dict（exit_code/stdout/stderr）。
+    失败收敛为返回值而不向上抛出，避免拖垮同一次巡检的常规巡检项结果。
+    """
+    capable = False
+    try:
+        cap = run_command("command -v aureport || true", timeout=timeout)
+        capable = bool(((cap or {}).get("stdout") or "").strip())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("security_daily capability probe failed: %s", exc)
+    try:
+        res = run_command(GENERATE_REPORT_CMD, timeout=timeout) or {}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "capable": capable, "path": "generated",
+                "md": "", "missing": False,
+                "error": f"现场生成中断: {type(exc).__name__}: {exc}", "code": -1}
+    code = res.get("exit_code")
+    out = res.get("stdout") or ""
+    err = res.get("stderr") or ""
+    if code != 0 and not out.strip():
+        return {"ok": False, "capable": capable, "path": "generated",
+                "md": "", "missing": False, "error": (err or "生成失败").strip(),
+                "code": code}
+    return {
+        "ok": True, "capable": capable,
+        "path": "generated::" + report_date,
+        "md": out.strip(),
+        "missing": False, "error": err.strip(), "code": code,
+    }
+
+
 def collect_server_report(db: Session, server_cfg: Dict[str, Any],
                           report_date: str, *, thresholds: Optional[Dict[str, Any]] = None,
                           persist_risks: bool = True) -> Dict[str, Any]:
     """采集单台服务器日报并落库，返回结果 dict。"""
     server_name = server_cfg.get("name") or server_cfg.get("id") or "-"
     fetched = read_daily_markdown(server_cfg, report_date)
-    if not fetched["ok"] or fetched.get("missing"):
+    return collect_server_report_from_fetched(
+        db, server_cfg, report_date, fetched,
+        thresholds=thresholds, persist_risks=persist_risks,
+    )
+
+
+def collect_server_report_from_fetched(db: Session, server_cfg: Dict[str, Any],
+                                       report_date: str, fetched: Dict[str, Any], *,
+                                       thresholds: Optional[Dict[str, Any]] = None,
+                                       persist_risks: bool = True) -> Dict[str, Any]:
+    """把已获取到的日报 markdown 解析并落库（不发起 SSH/命令执行）。"""
+    server_name = server_cfg.get("name") or server_cfg.get("id") or "-"
+    fetched = fetched or {}
+    if not fetched.get("ok") or fetched.get("missing"):
         # 标记缺失，不覆盖已有正常记录（写段串行化 + 锁重试；
         # 锁按次获取：重试退避睡眠不持锁，避免拖住其他 worker 的写段）
         def _persist_missing():
@@ -514,6 +623,9 @@ def collect_server_report(db: Session, server_cfg: Dict[str, Any],
             row.summary = {
                 "login_failures": next((i.get("count") for i in items if i["kind"] == "login_failures"), 0),
                 "banned_ips": len(next((i.get("ips") for i in items if i["kind"] == "fail2ban_bans"), [])),
+                "fail2ban_state": next((i.get("service_state") for i in items if i["kind"] == "fail2ban_bans"), "unknown"),
+                "login_failures_cumulative": next(
+                    (i.get("count_cumulative") for i in items if i["kind"] == "login_failures"), None),
                 "account_changes": next((i.get("count") for i in items if i["kind"] == "account_changes"), 0),
                 "load_avg": next((i.get("load_avg") for i in items if i["kind"] == "system_load"), None),
                 "reasons": reasons,

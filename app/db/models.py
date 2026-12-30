@@ -1308,6 +1308,8 @@ class InspectionTierSchedule(Base):
     enabled = Column(Boolean, default=True, index=True)
     timeout_minutes = Column(Integer, default=60)
     concurrency = Column(Integer, default=3)
+    # 每日巡检批次在同一条 SSH 会话里追加安全日报采集（默认关闭，避免改动手动巡检语义）
+    include_security_daily = Column(Boolean, default=False)
     target_filter = Column(JSON, default=dict)        # 兼容字段，dispatcher 忽略
     categories = Column(JSON, default=list)           # 该级要跑的巡检项 code
     thresholds = Column(JSON, default=dict)           # {score_fail_below, high_issue_count, ...}
@@ -1413,3 +1415,180 @@ class RoutingTicketRef(Base):
     # 与票据同源的过期时间（朴素 UTC，仅用于清理；有效性判定以票据自身为准）
     expires_at = Column(DateTime, nullable=False, index=True)
     created_at = Column(DateTime, default=_utcnow, index=True)
+
+
+class KernelException(Base):
+    """Time-boxed, approved risk acceptance for an unpatched kernel on one asset."""
+
+    __tablename__ = "kernel_exceptions"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    server_name = Column(String(128), nullable=False, index=True)
+    cve_id = Column(String(64), nullable=False, index=True)
+    owner = Column(String(128), nullable=False)
+    approved_by = Column(String(128), nullable=False)
+    due_at = Column(DateTime, nullable=False, index=True)
+    compensating_control = Column(Text, nullable=False)
+    reason = Column(Text, nullable=False)
+    status = Column(String(24), nullable=False, default="ACTIVE", index=True)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class KernelBaseline(Base):
+    """Pre-change kernel state used for evidence-based rollback (old kernel + boot entry)."""
+
+    __tablename__ = "kernel_baselines"
+    __table_args__ = (UniqueConstraint("server_name", "cve_id", name="uq_kernel_baseline_asset_cve"),)
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    server_name = Column(String(128), nullable=False, index=True)
+    cve_id = Column(String(64), nullable=False)
+    old_kernel = Column(String(128), default="")
+    old_source_version = Column(String(128), default="")
+    fixed_version = Column(String(128), default="")
+    config_present = Column(Boolean, default=False)
+    config_content = Column(Text, default="")
+    installed_packages = Column(JSON, default=list)
+    old_boot_entry = Column(String(512), default="")
+    old_boot_index = Column(String(64), default="")
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class KernelRemediationEvent(Base):
+    """Append-only trail of kernel action outcomes per asset."""
+
+    __tablename__ = "kernel_remediation_events"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    server_name = Column(String(128), nullable=False, index=True)
+    cve_id = Column(String(64), nullable=False)
+    action_type = Column(String(48), nullable=False)
+    status = Column(String(64), nullable=False)
+    approval_id = Column(String(64), nullable=True)
+    plan_id = Column(String(64), nullable=True)
+    step_key = Column(String(128), nullable=True)
+    operator = Column(String(128), default="")
+    detail = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=_utcnow, index=True)
+
+
+class KernelHostLock(Base):
+    """Per-host exclusion lock for kernel remediation (TTL, stale takeover allowed).
+
+    The primary key is the canonical server_name, so two approvals/plans can
+    never run a kernel mutation on the same host concurrently. Locks expire so
+    a crashed worker cannot block remediation forever; takeover is recorded.
+    """
+
+    __tablename__ = "kernel_host_locks"
+
+    server_name = Column(String(128), primary_key=True)
+    holder = Column(String(256), nullable=False, default="")
+    action_type = Column(String(48), nullable=False, default="")
+    approval_id = Column(String(64), nullable=True)
+    plan_id = Column(String(64), nullable=True)
+    acquired_at = Column(DateTime, nullable=False, default=_utcnow)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class WorkflowDefinition(Base):
+    """Versioned, immutable workflow topology persisted for audit/replay."""
+    __tablename__ = "workflow_definitions"
+    __table_args__ = (
+        UniqueConstraint("workflow_key", "version", name="uq_workflow_definition_version"),
+    )
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    workflow_key = Column(String(64), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    digest = Column(String(64), nullable=False)
+    schema_json = Column(JSON, default=dict)
+    enabled = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=_utcnow, nullable=False)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class WorkflowRun(Base):
+    """Durable workflow instance. State transitions are persisted, not in-memory."""
+    __tablename__ = "workflow_runs"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    workflow_key = Column(String(64), nullable=False, index=True)
+    workflow_version = Column(Integer, nullable=False)
+    definition_digest = Column(String(64), nullable=False)
+    idempotency_key = Column(String(255), nullable=False, unique=True, index=True)
+    trigger_type = Column(String(32), nullable=False, default="manual")
+    trigger_actor = Column(String(160), nullable=False, default="system")
+    rerun_of = Column(String(32), nullable=True, index=True)
+    reason = Column(Text, nullable=True)
+    input_json = Column(JSON, default=dict)
+    status = Column(String(32), nullable=False, default="PENDING", index=True)
+    current_step_key = Column(String(128), nullable=True)
+    cancel_requested = Column(Boolean, nullable=False, default=False)
+    cancel_reason = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    result_json = Column(JSON, default=dict)
+    created_at = Column(DateTime, nullable=False, default=_utcnow, index=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class WorkflowStepRun(Base):
+    """One durable workflow step with retry, lease and fencing-token metadata."""
+    __tablename__ = "workflow_step_runs"
+    __table_args__ = (
+        UniqueConstraint("run_id", "step_key", name="uq_workflow_step_run_key"),
+    )
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    run_id = Column(String(32), ForeignKey("workflow_runs.id", ondelete="CASCADE"), nullable=False, index=True)
+    step_key = Column(String(128), nullable=False)
+    step_type = Column(String(64), nullable=False)
+    step_order = Column(Integer, nullable=False, default=0)
+    status = Column(String(32), nullable=False, default="PENDING", index=True)
+    attempt = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=3)
+    available_at = Column(DateTime, nullable=True)
+    lease_owner = Column(String(160), nullable=True)
+    lease_expires_at = Column(DateTime, nullable=True, index=True)
+    fencing_token = Column(Integer, nullable=False, default=0)
+    idempotency_key = Column(String(255), nullable=False, unique=True, index=True)
+    input_digest = Column(String(64), nullable=False)
+    input_json = Column(JSON, default=dict)
+    output_json = Column(JSON, default=dict)
+    external_kind = Column(String(32), nullable=True)
+    external_id = Column(String(64), nullable=True, index=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class WorkflowOutbox(Base):
+    """Durable outbound delivery. Claimed with a lease; token digest is stored, raw token returned once."""
+    __tablename__ = "workflow_outbox"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    event_key = Column(String(255), nullable=False, unique=True, index=True)
+    run_id = Column(String(32), ForeignKey("workflow_runs.id", ondelete="CASCADE"), nullable=False, index=True)
+    step_key = Column(String(128), nullable=False)
+    destination = Column(String(64), nullable=False, index=True)
+    event_type = Column(String(128), nullable=False)
+    payload_json = Column(JSON, nullable=False, default=dict)
+    status = Column(String(32), nullable=False, default="PENDING", index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=5)
+    next_attempt_at = Column(DateTime, nullable=True)
+    lease_owner = Column(String(160), nullable=True)
+    lease_token_hash = Column(String(64), nullable=True)
+    lease_expires_at = Column(DateTime, nullable=True, index=True)
+    external_ref = Column(String(255), nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+    confirmed_at = Column(DateTime, nullable=True)

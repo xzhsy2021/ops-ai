@@ -633,7 +633,8 @@ def run_servers_batch(args: Dict[str, Any], ctx, db):
     name="ops.inspection.run_security_daily",
     title="执行安全日报巡检",
     description=(
-        "单独触发一次每日安全日报巡检（daily security report inspection）。"
+        "单独触发一次每日安全日报巡检（daily security report inspection），不含 daily-vitals 常规巡检；"
+        "每日例行请优先使用 ops.inspection.run_daily_vitals 一次完成巡检与安全日报。"
         "现场采集所有已启用安全监控模块服务器的安全日报，每台服务器生成 5 个检查块："
         "aureport 登录记录/登录失败次数/账户变更/fail2ban 封禁/系统负载。"
         "依据阈值评估风险并写入风险台账（SecurityRisk），再聚合归档为每日安全巡检日报到报告中心。"
@@ -716,6 +717,174 @@ def run_security_daily(args: Dict[str, Any], ctx, db):
     }
 
 
-# ============ 巡检记录 / 风险问题 清理（解决孤儿 RUNNING 记录 & 风险问题清理） ============
+# 每日综合巡检固定读取 OPS 保存的 daily-vitals 计划配置（分类、阈值、时限、并发）。
+_DAILY_VITALS_SCHEDULE_NAME = "daily-vitals"
 
+
+@registry.register(
+    name="ops.inspection.run_daily_vitals",
+    title="执行每日综合巡检（合并安全日报）",
+    description=(
+        "外部定时调用的每日综合巡检入口（daily vitals）。读取 OPS 中保存的 daily-vitals 巡检计划，"
+        "执行常规巡检项（进程端口/磁盘/服务状态/内存/备份等），并在同一台服务器的同一次 SSH 登录连接内"
+        "合并采集每日安全日报；随后聚合归档为每日安全巡检日报并返回巡检评分、风险等级、安全日报汇总与归档信息。"
+        "调用后立即进入统一任务中心异步执行并返回 job_id；请用 ops.wait_job 等待终态，再读取结果。"
+        "适用于外部应用（如 OpenClaw）发起每日例行巡检，OPS 本身只保存计划不主动调度。"
+        "中文关键词：每日巡检 / 每日综合巡检 / 合并巡检 / 安全日报 / 每日安全巡检 / 服务器每日巡检 / 每日体检 / daily-vitals。"
+    ),
+    scopes=["ops:read", "ops:write"],
+    risk="medium",
+    category="inspection_execute",
+    write=True,
+    force_taskize=True,
+    requires_confirmation=True,
+    ai_callable=True,
+    ai_auto_callable=False,
+    data_sensitivity="internal",
+    output_masking=True,
+    related_tools=["ops.wait_job", "ops.security_report.get_daily_report", "ops.security_report.summarize",
+                   "ops.inspection.list_runs", "ops.inspection.get_run_raw_output", "ops.get_job_status"],
+    keywords=["每日巡检", "每日综合巡检", "合并巡检", "daily-vitals", "安全日报", "每日安全巡检", "每日体检"],
+    recommended_use_cases=[
+        "外部应用定时发起每日例行巡检：一次调用完成常规巡检与每日安全日报采集、归档",
+        "按天生成每日综合巡检与安全日报：report_date 指定 YYYY-MM-DD",
+        "巡检后读取 daily-vitals 评分、风险等级、问题数、登录失败/封禁汇总与报告归档",
+    ],
+    example_prompts=[
+        "触发今天的每日综合巡检并生成安全日报",
+        "执行 daily-vitals 每日巡检，完成后汇总巡检评分和安全日报",
+        "按已保存的每日巡检计划跑一次，合并采集安全日报",
+    ],
+    input_schema={
+        "type": "object",
+        "properties": {
+            "report_date": {"type": "string", "description": "安全日报日期 YYYY-MM-DD，缺省=按巡检计划时区的今天"},
+            "confirm_text": {"type": "string",
+                             "description": "确认短语：CONFIRM ops.inspection.run_daily_vitals"},
+        },
+        "additionalProperties": False,
+    },
+)
+def run_daily_vitals(args: Dict[str, Any], ctx, db):
+    """统一任务中心里执行 daily-vitals + 每日安全日报合并任务。
+
+    仅复用 ctx.job_id 指向的 mcp_tool 任务写进度，不另建内部 scheduler 任务。
+    成功/失败由 job_service 根据本函数正常返回或抛异常收口。
+    """
+    from datetime import datetime as _datetime
+    from zoneinfo import ZoneInfo
+
+    from app.db.models import InspectionTierSchedule
+    from app.services.inspection_tier_dispatcher import _utcnow, compute_next_run_at, execute_tier
+
+    args = args or {}
+    raw_date = args.get("report_date")
+    report_date = None
+    if raw_date is not None and str(raw_date).strip():
+        report_date = str(raw_date).strip()
+        try:
+            _datetime.strptime(report_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="report_date 必须为 YYYY-MM-DD")
+
+    schedule = db.query(InspectionTierSchedule).filter(
+        InspectionTierSchedule.name == _DAILY_VITALS_SCHEDULE_NAME
+    ).first()
+    if schedule is None:
+        raise HTTPException(status_code=404, detail=f"未找到名为 {_DAILY_VITALS_SCHEDULE_NAME} 的巡检计划")
+
+    if not report_date:
+        try:
+            _tz = ZoneInfo(schedule.timezone or "Asia/Shanghai")
+        except Exception:
+            _tz = ZoneInfo("Asia/Shanghai")
+        report_date = _datetime.now(_tz).strftime("%Y-%m-%d")
+
+    job_id = str(getattr(ctx, "job_id", "") or "").strip()
+    if not job_id:
+        raise HTTPException(status_code=500, detail="统一任务编号缺失，无法执行每日综合巡检")
+
+    actor = _actor(ctx)
+    try:
+        result = execute_tier(
+            schedule,
+            job_id=job_id,
+            created_by=f"tool:{actor}",
+            include_security_daily=True,
+            report_date=report_date,
+        )
+    except Exception as exc:
+        try:
+            schedule.last_run_at = _utcnow()
+            schedule.last_status = "failed"
+            schedule.last_error = str(exc)
+            schedule.last_run_id = None
+            schedule.next_run_at = compute_next_run_at(
+                schedule.cron_expression, base=schedule.last_run_at, tz_name=schedule.timezone
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+        raise
+
+    finished_at = _utcnow()
+    schedule.last_run_at = finished_at
+    schedule.last_status = result.get("status")
+    schedule.last_error = result.get("error")
+    schedule.last_run_id = result.get("run_id")
+    schedule.next_run_at = compute_next_run_at(
+        schedule.cron_expression, base=finished_at, tz_name=schedule.timezone
+    )
+    db.commit()
+
+    status = result.get("status")
+    sec = result.get("security_daily") if isinstance(result.get("security_daily"), dict) else {}
+    sec_summary = sec.get("summary") if isinstance(sec.get("summary"), dict) else {}
+    sec_archive = sec.get("archive") if isinstance(sec.get("archive"), dict) else {}
+    next_actions = []
+    if sec_archive.get("md") or sec_archive.get("html"):
+        next_actions.append({
+            "tool": "ops.security_report.get_daily_report",
+            "arguments": {"report_date": report_date},
+            "description": "读取当天已归档的每日安全巡检日报，可下载 HTML/Markdown 附件。",
+        })
+    if result.get("run_id"):
+        next_actions.append({
+            "tool": "ops.inspection.get_run_raw_output",
+            "arguments": {"run_id": result.get("run_id")},
+            "description": "查看主巡检运行的原始命令输出与证据。",
+        })
+
+    return {
+        "ok": status in ("success", "high_alert"),
+        "status": status,
+        "schedule_name": schedule.name,
+        "tier": result.get("tier", schedule.tier),
+        "report_date": report_date,
+        "score": result.get("score"),
+        "severity": result.get("severity"),
+        "reasons": result.get("reasons") or [],
+        "server_count": result.get("server_count", 0),
+        "category_count": result.get("category_count", 0),
+        "issue_count": result.get("issue_count", 0),
+        "run_id": result.get("run_id"),
+        "run_ids": result.get("run_ids") or [],
+        "started_at": result.get("started_at"),
+        "finished_at": result.get("finished_at"),
+        # 与旧 run_security_daily 返回字段对齐，方便外部应用沿用汇总读取逻辑。
+        "ok_count": sec_summary.get("ok_count", 0),
+        "failed_count": sec_summary.get("failed_count", 0),
+        "high_count": sec_summary.get("high_count", 0),
+        "medium_count": sec_summary.get("medium_count", 0),
+        "login_failures_total": sec_summary.get("login_failures_total", 0),
+        "banned_ips_total": sec_summary.get("banned_ips_total", 0),
+        "summary": sec_summary,
+        "security_daily": sec,
+        "archive": sec_archive,
+        "inspection": {k: v for k, v in result.items() if k != "security_daily"},
+        "next_actions": next_actions,
+    }
+
+
+# ============ 巡检记录 / 风险问题 清理（解决孤儿 RUNNING 记录 & 风险问题清理） ============
 

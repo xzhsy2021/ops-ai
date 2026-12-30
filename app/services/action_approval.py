@@ -290,6 +290,16 @@ class ActionApprovalService:
             return None
         request_actor_key = _request_actor_key(approval)
         authorized_keys = _identity_keys(approval.authorized_identities)
+        from app.services.kernel_security import KERNEL_ACTION_TYPES
+        if str(approval.action_type or "").upper() in KERNEL_ACTION_TYPES:
+            # 内核变更的高风险动作只允许独立审批人批准；既不能走临时自审批授权，
+            # 也不能让请求人本人消费自己的工单（即使被配置在 authorized_identities 中）。
+            if approval.temporary_grant_id:
+                self.last_consume_error = "内核变更禁止使用临时自审批授权，需独立审批人批准"
+                return None
+            if request_actor_key == context.actor_key:
+                self.last_consume_error = "内核变更必须由独立审批人批准（请求人不能自批）"
+                return None
         if request_actor_key == context.actor_key:
             # 自审批路径：请求方==消费方时。若审批绑定了临时授权（temporary_grant_id
             # 非空），必须校验授权仍活跃——即使消费方在 authorized_keys 中（受益人

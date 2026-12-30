@@ -79,6 +79,11 @@ async def lifespan(app: FastAPI):
         except Exception:
             logger.exception("Failed to initialize tool registry")
         try:
+            from app.services.workflow_engine import ensure_builtin_workflow_definition
+            ensure_builtin_workflow_definition(db)
+        except Exception:
+            logger.exception("Failed to seed builtin workflow definition")
+        try:
             from app.api.deploy_v2 import ensure_deploy_worker_running
             ensure_deploy_worker_running()
             logger.info("  发布后台 Worker 已启动")
@@ -157,12 +162,14 @@ async def lifespan(app: FastAPI):
     # 但没有任何地方自动拉起它，导致 inspection_tier_schedules.next_run_at
     # 从 2026-06-06 起再没推进 —— 三层巡检空转近半年，2026-11-25 的 xmrig
     # 入侵没有任何自动巡检记录。这里在启动时起常驻守护线程。
-    # 环境变量 OPS_TIER_DISPATCHER=0 可关闭。
+    # 2026-12-18：OPS 只保存巡检定时配置，默认不再主动执行；每日巡检由外部应用
+    # （如 OpenClaw）通过 ops.inspection.run_daily_vitals 发起。仅显式设置
+    # OPS_TIER_DISPATCHER=1 时才启用内部调度器（兼容旧部署/排障用途）。
     def _tier_dispatcher_loop():
-        import os as _os
         import time as _time
-        if str(_os.getenv("OPS_TIER_DISPATCHER", "1")).strip() in ("0", "false", "False", ""):
-            logger.info("  巡检分层调度器: 已通过 OPS_TIER_DISPATCHER 关闭")
+        from app.services.inspection_tier_dispatcher import internal_dispatcher_enabled
+        if not internal_dispatcher_enabled():
+            logger.info("  巡检分层调度器: 默认关闭（只保存定时配置，由外部应用触发）")
             return
         interval = 30
         try:
@@ -186,7 +193,25 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Failed to start inspection tier dispatcher")
 
+    try:
+        from app.services.workflow_engine import (
+            start_workflow_worker,
+            stop_workflow_worker,
+            workflow_worker_enabled,
+        )
+        if workflow_worker_enabled():
+            start_workflow_worker()
+            logger.info("  Workflow worker 已启动")
+    except Exception:
+        logger.exception("Failed to start workflow worker")
+
     yield
+
+    try:
+        from app.services.workflow_engine import stop_workflow_worker
+        stop_workflow_worker()
+    except Exception:
+        logger.exception("Failed to stop workflow worker")
 
     from app.api.deploy._shared import _shutdown_log_db
     try:
@@ -393,13 +418,16 @@ from app.api.execution_plans import router as execution_plans_router
 from app.api.temporary_approvals import router as temporary_approvals_router
 from app.api.v2.status import router as status_aggregate_router
 from app.api.matrix import matrix_router, matrix_deploy_router
+from app.api.monitoring_platform import router as monitoring_platform_router
+from app.api.workflows import router as workflows_router
 
 _v2_routers = [
     deploy_v2_router, pipeline_v2_router, resource_v2_router,
     auth_v2_router, groups_v2_router,
     servers_v2_router, jump_hosts_v2_router, admin_ops_router, sftp_router,
     maintenance_router, task_center_router, audit_router, tools_router, mcp_router, capabilities_router, system_router, reports_router, inspection_router, db_tools_router, dashboard_router, mcp_gateway_router, status_aggregate_router, approvals_router, execution_plans_router, temporary_approvals_router,
-    matrix_router, matrix_deploy_router,
+    matrix_router, matrix_deploy_router, monitoring_platform_router,
+    workflows_router,
 ]
 _v2_routers_ws = [
     terminal_ws_router,

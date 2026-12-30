@@ -234,7 +234,7 @@ def test_prepare_plan_accepts_nested_targets(db):
                     "overwrite": True,
                     "confirm_path": "/data/web/crypto-trader-web.tar.gz",
                     "defer_package_from_dependency": True,
-                    "targets": ["47.84.58.154-量化测试"],
+                    "targets": ["server1"],
                 }
             },
             "dependencies": ["pullweb2"],

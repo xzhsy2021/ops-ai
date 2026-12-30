@@ -503,6 +503,13 @@ _STEP_VERBS = {
     "PACKAGE_CLEANUP": "包清理",
     "MATRIX_PULL": "拉取附件",
     "EXEC_REMOTE": "远程命令",
+    "TLS_MITIGATE": "TLS缓解",
+    "KERNEL_INSTALL": "内核安装",
+    "HOST_REBOOT": "主机重启",
+    "KERNEL_VERIFY": "内核验证",
+    "KERNEL_ROLLBACK": "内核回滚",
+    "MITIGATION_REMOVE": "移除TLS缓解",
+    "KERNEL_EXCEPTION": "内核例外登记",
 }
 
 
@@ -567,6 +574,7 @@ def _approval_reply_template(
     exec_timeout_seconds: int = 0,
     risk_notes=None,
     prod_confirm_text: str = "",
+    extra_note_lines=None,
 ) -> str:
     """生成固定格式的中文 Markdown 审批回执（Agent 直接转发，禁止自由发挥）。
 
@@ -657,6 +665,10 @@ def _approval_reply_template(
         for note in (risk_notes or []):
             lines.append(f"  - 提示：{note}")
     lines.append(f"- 有效期至：`{_fmt_expiry(expires_at)}`")
+    for _extra in (extra_note_lines or []):
+        _extra_line = str(_extra or "").rstrip()
+        if _extra_line:
+            lines.append(_extra_line)
     if prod_confirm_text:
         lines.append(
             f"- 生产环境额外确认：`{prod_confirm_text}`（第 4 层防护，"
@@ -1267,6 +1279,13 @@ _TARGETS_STEP_TYPES = {
     "RELEASE",
     "ROLLBACK",
     "DML",
+    "TLS_MITIGATE",
+    "KERNEL_INSTALL",
+    "HOST_REBOOT",
+    "KERNEL_VERIFY",
+    "KERNEL_ROLLBACK",
+    "MITIGATION_REMOVE",
+    "KERNEL_EXCEPTION",
 }
 
 
@@ -1294,6 +1313,13 @@ _TARGETS_REQUIRED_LABELS = {
     "RELEASE": "发布",
     "ROLLBACK": "回滚",
     "DML": "数据变更",
+    "TLS_MITIGATE": "TLS缓解",
+    "KERNEL_INSTALL": "内核安装",
+    "HOST_REBOOT": "主机重启",
+    "KERNEL_VERIFY": "内核验证",
+    "KERNEL_ROLLBACK": "内核回滚",
+    "MITIGATION_REMOVE": "移除TLS缓解",
+    "KERNEL_EXCEPTION": "内核例外登记",
 }
 
 
@@ -1623,6 +1649,118 @@ def _normalize_exec_targets(raw_targets, db, max_targets: int) -> list[str]:
     return canonical_targets
 
 
+def _canonical_kernel_targets(raw_targets, db) -> list[str]:
+    """Resolve kernel targets to canonical server names without applying the exec target cap."""
+    if isinstance(raw_targets, str):
+        raw_targets = [raw_targets]
+    if not isinstance(raw_targets, (list, tuple)):
+        raise HTTPException(status_code=400, detail="targets 必须是字符串数组")
+    out: list[str] = []
+    for item in raw_targets:
+        wanted = str(item or "").strip()
+        if not wanted:
+            continue
+        srv = resolve_server(wanted, db=db)
+        if not srv:
+            raise HTTPException(status_code=404, detail=f"Server not found: {wanted}")
+        name = str(srv.get("name") or wanted)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _independent_kernel_approvers(approvers: list[str], message_context) -> list[str]:
+    """Dirty Wrap kernel changes need an approver other than the requester."""
+    actor_key = f"{message_context.channel}:{message_context.channel_account_id}:{message_context.sender_id}"
+    independent = [
+        sender_id for sender_id in approvers
+        if f"{message_context.channel}:{message_context.channel_account_id}:{sender_id}" != actor_key
+    ]
+    if not independent:
+        raise HTTPException(
+            status_code=403,
+            detail="内核变更必须由独立审批人批准：请求人不能是唯一审批人（禁止自批，且不支持临时自审批授权）",
+        )
+    return independent
+
+
+def _kernel_note_lines(steps, action_type: str = "", parameters: dict | None = None) -> list[str]:
+    """Approver-facing explanation for kernel remediation actions."""
+    from app.services.kernel_security import CVE_ID, KERNEL_ACTION_TYPES
+
+    lines: list[str] = []
+    text_types = {
+        str((s.get("action_type") if isinstance(s, dict) else getattr(s, "action_type", "")) or "").strip().upper()
+        for s in (steps or [])
+    }
+    if action_type:
+        text_types.add(str(action_type).upper())
+    if not (text_types & KERNEL_ACTION_TYPES):
+        return lines
+    lines.append(
+        f"- 内核修复（{CVE_ID}）：由专用执行器执行，**不套用通用 exec_remote 白名单**；"
+        "必须由独立审批人批准，禁止临时自审批；步骤失败即停，已成功步骤不自动重试、不自动回滚。"
+    )
+    if action_type:
+        detail = dict(parameters or {})
+        summary = ", ".join(
+            f"{k}={v}" for k, v in detail.items() if k not in {"targets", "cve_id"} and v not in (None, "", [], {})
+        )
+        lines.append(f"- 内核动作：`{str(action_type).upper()}`；冻结参数：`{summary or '（无）'}`")
+    lines.append(
+        "- 修复门槛：运行内核软件包版本须 ≥ Debian 修复版本（bookworm `6.1.195-1` / trixie `6.12.122-1`）；"
+        "仅安装新内核（PATCHED_INSTALLED）**不算修复**，必须重启进入新内核并由 KERNEL_VERIFY 证明运行版本达标。"
+    )
+    lines.append(
+        "- 缓解：`TLS_MITIGATE` 写入 `install tls /bin/false` 并验证生效；tls 正在被引用时不会强行卸载（等待重启）；"
+        "重启不会清除内核本身的漏洞。"
+    )
+    lines.append(
+        "- 回滚：`KERNEL_ROLLBACK` 仅使用执行前记录的旧内核启动项精确匹配 grub.cfg，找不到即阻断；"
+        "回滚成功后主机仍为未修复（ROLLED_BACK_UNPATCHED）并恢复 tls 缓解，需重新排期或登记例外。"
+    )
+    lines.append(
+        "- 例外：`KERNEL_EXCEPTION` 需 owner、补偿控制与到期时间；到期自动 EXPIRED 并重新计入需处置，例外不等于修复。"
+    )
+    return lines
+
+
+def _freeze_kernel_plan_steps(steps: list[dict], db) -> tuple[list[dict], list[str]]:
+    """Validate and freeze kernel remediation steps in an execution plan."""
+    from app.services.kernel_remediation import normalize_kernel_parameters
+    from app.services.kernel_security import KERNEL_ACTION_TYPES
+
+    frozen_steps: list[dict] = []
+    kernel_targets: list[str] = []
+    for raw_step in steps:
+        step = dict(raw_step)
+        action_type = str(step.get("action_type") or "").strip().upper()
+        if action_type not in KERNEL_ACTION_TYPES:
+            frozen_steps.append(step)
+            continue
+        step["action_type"] = action_type
+        parameters = dict(step.get("parameters") or {})
+        nested = parameters.pop("action_parameters", None)
+        if nested is not None and not isinstance(nested, dict):
+            raise HTTPException(status_code=400, detail=f"{action_type} 的 action_parameters 必须是对象")
+        merged = {**(nested or {}), **parameters}
+        raw_targets = merged.get("targets")
+        targets = _canonical_kernel_targets(raw_targets, db)
+        if not targets:
+            raise HTTPException(status_code=400, detail=f"内核步骤 {step.get('step_key') or action_type} 缺少目标服务器")
+        merged.pop("targets", None)
+        try:
+            frozen = normalize_kernel_parameters(action_type, merged, targets)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"内核步骤 {step.get('step_key') or action_type} 参数不合法：{exc}")
+        step["parameters"] = frozen
+        for name in targets:
+            if name not in kernel_targets:
+                kernel_targets.append(name)
+        frozen_steps.append(step)
+    return frozen_steps, kernel_targets
+
+
 @registry.register(
     name="ops.approval.prepare_exec",
     title="准备远程命令执行审批",
@@ -1857,6 +1995,169 @@ def approval_prepare_exec(args, ctx, db):
             + "后调用 ops.approval.execute：approval_id=本结果 approval_id、"
             "short_code=审批消息里的完整短语、room_id=审批消息所在房间、"
             "approver_matrix_id=审批人 Matrix ID。"
+        ),
+    }
+
+
+@registry.register(
+    name="ops.approval.prepare_kernel_action",
+    title="准备内核修复动作审批",
+    description=(
+        "为 Dirty Wrap（CVE-2026-145930）内核修复创建不可变审批工单。动作类型："
+        "TLS_MITIGATE（写 install tls /bin/false 并验证，不强行卸载在用 tls）、"
+        "KERNEL_INSTALL（仅允许 linux-image/headers-amd64|cloud-amd64，apt candidate 必须 ≥ Debian 修复门槛，"
+        "只安装不重启，PATCHED_INSTALLED 不算修复）、HOST_REBOOT（仅单机，仅当已装达标内核）、"
+        "KERNEL_VERIFY（验证运行内核软件包版本 ≥ 修复门槛、可选要求缓解生效与旧内核）、"
+        "KERNEL_ROLLBACK（仅单机，按记录的旧启动项精确匹配，回滚后仍为未修复并恢复缓解）、"
+        "MITIGATION_REMOVE（仅运行内核已达修复门槛后移除 dirtywrap.conf 中的 tls 安装拦截行）、"
+        "KERNEL_EXCEPTION（仅单机，需 owner、compensating_control、reason、due_at，到期自动失效）。"
+        "HOST_REBOOT/KERNEL_ROLLBACK 必须提供 drain_confirmed_by（确认已摘流的责任人）；"
+        "安装前预检磁盘、apt 锁、DKMS；重启前后按 systemd/docker/pm2 做业务健康门禁；"
+        "内核动作受每主机互斥锁与可选维护窗口（not_before/not_after，≤12h）约束。"
+        "参数在建单时校验冻结；必须由独立审批人（非请求人）批准，禁止临时自审批。"
+        "返回 reply_template 必须原样发送到房间，审批通过后调用 ops.approval.execute 执行。"
+        "中文：内核修复审批/Dirty Wrap 修复/TLS 缓解/内核升级/内核回滚/内核验证/内核例外。"
+    ),
+    scopes=["ops:read"],
+    risk="low",
+    requires_human_approval=True,
+    category="approval_prepare",
+    keywords=["内核修复", "Dirty Wrap", "CVE-2026-145930", "kernel", "TLS_MITIGATE", "KERNEL_INSTALL", "KERNEL_VERIFY", "KERNEL_ROLLBACK"],
+    input_schema={
+        "type": "object",
+        "properties": {
+            **_common_prepare_schema()["properties"],
+            "targets": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "目标服务器名称列表（也接受 host / UUID）",
+            },
+            "action_type": {
+                "type": "string",
+                "enum": ["TLS_MITIGATE", "KERNEL_INSTALL", "HOST_REBOOT", "KERNEL_VERIFY", "KERNEL_ROLLBACK", "MITIGATION_REMOVE", "KERNEL_EXCEPTION"],
+                "description": "内核修复动作类型",
+            },
+            "parameters": {
+                "type": "object",
+                "description": (
+                    "动作参数：TLS_MITIGATE {unload_if_unused?: bool, not_before?, not_after?}；KERNEL_INSTALL {packages?: "
+                    "[linux-image-amd64|linux-headers-amd64|linux-image-cloud-amd64|linux-headers-cloud-amd64], allow_dkms_rebuild?: bool, "
+                    "not_before?, not_after?}；"
+                    "HOST_REBOOT {reboot_timeout_seconds?: 60..1800, drain_confirmed_by: string（必填，已摘流责任人）, "
+                    "not_before?, not_after?}；KERNEL_VERIFY {require_mitigation?: bool, old_kernel?: string}；"
+                    "KERNEL_ROLLBACK {reboot_timeout_seconds?: int, old_kernel?: string, drain_confirmed_by: string（必填）, not_before?, not_after?}；"
+                    "MITIGATION_REMOVE {not_before?, not_after?}（仅运行内核已修复）；KERNEL_EXCEPTION {owner, "
+                    "compensating_control, reason, due_at ISO-8601（未来且≤180天）}。"
+                ),
+            },
+        },
+        "required": _common_prepare_schema()["required"] + ["targets", "action_type"],
+        "additionalProperties": False,
+    },
+)
+def approval_prepare_kernel_action(args, ctx, db):
+    """Freeze a kernel remediation action and create an independent-approval ticket."""
+    from app.services.kernel_remediation import normalize_kernel_parameters
+    from app.services.kernel_security import CVE_ID
+
+    message_context, routing_revision, ticket_digest = _validated_prepare_ticket(args, ctx, db)
+    environment = str(args.get("environment") or "")
+    action_type = str(args.get("action_type") or "").strip().upper()
+    targets = _canonical_kernel_targets(args.get("targets"), db)
+    if not targets:
+        raise HTTPException(status_code=400, detail="targets 不能为空")
+    parameters = args.get("parameters") or {}
+    if not isinstance(parameters, dict):
+        raise HTTPException(status_code=400, detail="parameters 必须是对象")
+    try:
+        frozen = normalize_kernel_parameters(action_type, parameters, targets)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"内核动作参数不合法：{exc}")
+
+    # 环境隔离：目标必须属于 system@environment 的权威服务器清单（与计划同一闸门口径）。
+    from app.services.execution_plan import validate_targets_in_environment
+    from app.services.execution_plan import EnvironmentTargetViolation
+    try:
+        validate_targets_in_environment(db, args["system_name"], environment, targets, phase="prepare")
+    except EnvironmentTargetViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    approvers = _independent_kernel_approvers(
+        _lookup_approvers(
+            ctx,
+            args["system_name"],
+            args.get("service_name"),
+            channel=message_context.channel,
+            channel_account_id=message_context.channel_account_id,
+        ),
+        message_context,
+    )
+    approval, short_code = ActionApprovalService(db).prepare(
+        action_type=action_type,
+        tool_name="ops.approval.prepare_kernel_action",
+        message_context=message_context,
+        system_name=args["system_name"],
+        service_name=args.get("service_name"),
+        environment=environment,
+        targets=targets,
+        action_parameters=frozen,
+        routing_config_revision=routing_revision,
+        routing_ticket_digest=ticket_digest,
+        risk_level="high",
+        ai_reason=args.get("ai_reason", ""),
+        authorized_identities=[
+            {
+                "channel": message_context.channel,
+                "channel_account_id": message_context.channel_account_id,
+                "sender_id": sender_id,
+            }
+            for sender_id in approvers
+        ],
+    )
+    short_code = _reuse_short_code(
+        short_code,
+        action_types=[action_type],
+        system_name=args["system_name"],
+        environment=environment,
+        digest=approval.action_digest,
+    )
+    prod_confirm_text = _prod_confirm_clause(db, environment)
+    reply_template = _approval_reply_template(
+        kind="action",
+        status=approval.status,
+        object_id=approval.id,
+        short_code=short_code,
+        system_name=args["system_name"],
+        service_name=args.get("service_name") or "",
+        environment=environment,
+        targets=targets,
+        expires_at=approval.expires_at,
+        steps=[{"action_type": action_type}],
+        approvers=approvers,
+        prod_confirm_text=prod_confirm_text,
+        extra_note_lines=_kernel_note_lines([], action_type=action_type, parameters=frozen),
+    )
+    return {
+        "approval_id": approval.id,
+        "short_code": short_code,
+        "prod_confirm_text": prod_confirm_text or None,
+        "action_digest": approval.action_digest,
+        "expires_at": approval.expires_at.isoformat() if approval.expires_at else None,
+        "status": approval.status,
+        "action_type": action_type,
+        "cve_id": CVE_ID,
+        "targets": targets,
+        "parameters": {k: v for k, v in frozen.items() if k != "targets"},
+        "authorized_approvers": approvers,
+        "reply_mentions": [_matrix_id_of(_a) for _a in approvers],
+        "reply_template": reply_template,
+        "next_step": (
+            "把 reply_template 原样发到房间等待独立审批人批准（不要补发第二条说明）；"
+            "审批人在同一房间回复「批准 <确认短语>」"
+            + ("（生产环境还需带上 prod_confirm_text 从句）" if prod_confirm_text else "")
+            + "后调用 ops.approval.execute：approval_id=本结果 approval_id、short_code=审批消息里的完整短语、"
+            "room_id=审批消息所在房间、approver_matrix_id=审批人 Matrix ID。"
+            "升级/重启/回滚逐台推进，每台重启后调用 KERNEL_VERIFY 确认运行内核版本达标（PATCHED_INSTALLED 不算修复）。"
         ),
     }
 
@@ -2186,12 +2487,13 @@ def _plan_steps_schema() -> dict:
             "type": "object",
             "properties": {
                 "step_key": {"type": "string", "description": "计划内唯一步骤键"},
-                "action_type": {"type": "string", "description": "Step type: SERVICE_CONTROL / FILE_UPLOAD / HEALTH_CHECK / RELEASE / ROLLBACK / DML / PACKAGE_CLEANUP / MATRIX_PULL（从 Matrix 房间拉取附件到文件中心，parameters: room_id, sender, minutes?, filename?, system?, service?, overwrite?）。注意：FILE_UPLOAD 若依赖 MATRIX_PULL（直接或间接），其包与校验和由执行时拉取结果回填——禁止携带 expected_sha256/expected_size_bytes，package_name 只能等于 MATRIX_PULL 的 filename 或省略；独立 FILE_UPLOAD 才要求 package_name 引用文件中心已存在包并冻结其校验和。"},
+                "action_type": {"type": "string", "description": "Step type: SERVICE_CONTROL / FILE_UPLOAD / HEALTH_CHECK / RELEASE / ROLLBACK / DML / PACKAGE_CLEANUP / MATRIX_PULL（从 Matrix 房间拉取附件到文件中心，parameters: room_id, sender, minutes?, filename?, system?, service?, overwrite?）。注意：FILE_UPLOAD 若依赖 MATRIX_PULL（直接或间接），其包与校验和由执行时拉取结果回填——禁止携带 expected_sha256/expected_size_bytes，package_name 只能等于 MATRIX_PULL 的 filename 或省略；独立 FILE_UPLOAD 才要求 package_name 引用文件中心已存在包并冻结其校验和。内核修复（Dirty Wrap CVE-2026-145930）追加步骤类型：TLS_MITIGATE / KERNEL_INSTALL / HOST_REBOOT / KERNEL_VERIFY / KERNEL_ROLLBACK / KERNEL_EXCEPTION；每步 parameters 顶层必须给 targets（HOST_REBOOT/KERNEL_ROLLBACK/KERNEL_EXCEPTION 仅单机；KERNEL_INSTALL packages 仅允许 linux-image/headers-amd64|cloud-amd64；TLS_MITIGATE unload_if_unused 默认 true；KERNEL_EXCEPTION 需 owner/compensating_control/reason/due_at）。内核计划必须由独立审批人批准，禁止与 temporary_grant_id/grant_self_approval 同用。"},
                 "parameters": {
                     "type": "object",
                     "description": (
                         "冻结的步骤参数。需要目标服务器的步骤（FILE_UPLOAD / SERVICE_CONTROL / "
-                        "HEALTH_CHECK / RELEASE / ROLLBACK / DML）必须把 targets 写成步骤"
+                        "HEALTH_CHECK / RELEASE / ROLLBACK / DML / TLS_MITIGATE / KERNEL_INSTALL / "
+                        "HOST_REBOOT / KERNEL_VERIFY / KERNEL_ROLLBACK / MITIGATION_REMOVE / KERNEL_EXCEPTION）必须把 targets 写成步骤"
                         "顶层字段 [\"服务器名\"]；只写在 action_parameters 里会被建单规范化上提，"
                         "但两者都缺失时执行期必然失败。"
                     ),
@@ -2227,7 +2529,7 @@ def _plan_steps_schema() -> dict:
             "steps": _plan_steps_schema(),
             "policy": {
                 "type": "object",
-                "description": "执行策略（如 continue_on_error / max_retries）",
+                "description": "执行策略（如 continue_on_error / max_retries）。含内核修复步骤的计划强制 continue_on_error=false、max_retries=0；传入 continue_on_error=true 会被拒绝（400）。",
             },
             "risk_level": {"type": "string", "description": "风险等级（low/medium/high）"},
             "temporary_grant_id": {
@@ -2267,6 +2569,30 @@ def approval_prepare_plan(args, ctx, db):
     # 不允许以 targets=[] 建单、等到执行期才炸（2026-11-16 探针 6a2c739b）。
     _require_step_targets(normalized_steps, args.get("targets"), message_context)
     steps = _freeze_file_upload_plan_steps(normalized_steps, db)
+    from app.services.kernel_security import KERNEL_ACTION_TYPES
+
+    has_kernel = any(
+        isinstance(step, dict) and str(step.get("action_type") or "").strip().upper() in KERNEL_ACTION_TYPES
+        for step in steps
+    )
+    kernel_targets: list[str] = []
+    if has_kernel:
+        if args.get("temporary_grant_id") or args.get("grant_self_approval"):
+            raise HTTPException(
+                status_code=400,
+                detail="内核修复步骤必须由独立审批人批准，禁止与 temporary_grant_id / grant_self_approval 临时自审批授权同用",
+            )
+        approvers = _independent_kernel_approvers(approvers, message_context)
+        steps, kernel_targets = _freeze_kernel_plan_steps(steps, db)
+    raw_policy = args.get("policy") or {}
+    if not isinstance(raw_policy, dict):
+        raise HTTPException(status_code=400, detail="policy 必须是对象")
+    policy = dict(raw_policy)
+    if has_kernel:
+        if bool(policy.get("continue_on_error", False)):
+            raise HTTPException(status_code=400, detail="含内核修复步骤的执行计划强制失败即停，禁止 continue_on_error=true")
+        policy["continue_on_error"] = False
+        policy["max_retries"] = 0
     service = ExecutionPlanService(db)
 
     # 临时自审批授权：请求方为活跃授权受益人时自动附加自审批路径。
@@ -2277,7 +2603,7 @@ def approval_prepare_plan(args, ctx, db):
     ]
     grant_service = TemporaryApprovalService(db)
     action_types = [step.get("action_type") for step in steps if isinstance(step, dict)]
-    if grant_service.is_self_approval_allowed(
+    if not has_kernel and grant_service.is_self_approval_allowed(
         actor_key=message_context.actor_key,
         system_name=args["system_name"],
         environment_name=args["environment"],
@@ -2300,14 +2626,19 @@ def approval_prepare_plan(args, ctx, db):
             if beneficiary_identity not in authorized:
                 authorized.append(beneficiary_identity)
 
+    plan_targets = _canonical_kernel_targets(args.get("targets") or [], db) if has_kernel else list(args.get("targets") or [])
+    for name in kernel_targets:
+        if name not in plan_targets:
+            plan_targets.append(name)
+
     plan, short_code = service.prepare(
         message_context=message_context,
         system_name=args["system_name"],
         service_name=args.get("service_name"),
         environment=args["environment"],
-        targets=args.get("targets", []),
+        targets=plan_targets,
         steps=steps,
-        policy=args.get("policy", {}),
+        policy=policy,
         routing_config_revision=routing_revision,
         routing_ticket_digest=ticket_digest,
         risk_level=args.get("risk_level", "high"),
@@ -2359,6 +2690,7 @@ def approval_prepare_plan(args, ctx, db):
         package_size_bytes=package_size_bytes,
         package_sha256=package_sha256,
         prod_confirm_text=prod_confirm_text,
+        extra_note_lines=_kernel_note_lines(plan.steps) if has_kernel else None,
     )
 
     return {

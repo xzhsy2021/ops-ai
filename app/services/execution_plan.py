@@ -118,8 +118,55 @@ def _verify_approval_code_tolerant(short_code: str, plan: ExecutionPlan) -> bool
     )
 
 
+# P0 安全收口：只接受执行器真实注册的内置步骤类型。与 plan_executor.STEP_HANDLERS
+# 的键保持同一集合（测试断言两者一致），防止计划携带任意 floppy/custom 动作被
+# 注入的执行器执行或绕过步骤级网络/目标校验。
+SUPPORTED_ACTION_TYPES = frozenset({
+    "SERVICE_CONTROL", "HEALTH_CHECK", "RELEASE", "ROLLBACK", "DML",
+    "PACKAGE_CLEANUP", "FILE_UPLOAD", "MATRIX_PULL",
+    "TLS_MITIGATE", "KERNEL_INSTALL", "HOST_REBOOT", "KERNEL_VERIFY",
+    "KERNEL_ROLLBACK", "MITIGATION_REMOVE", "KERNEL_EXCEPTION",
+})
+
+
+def _step_declared_targets(raw_params: dict) -> set[str]:
+    """收集单步骤所有可能被执行器读取的目标声明。
+
+    - 顶层 parameters.targets
+    - parameters.action_parameters.targets（执行器 _step_targets 的第二读取面）
+    - 任意嵌套 dict 里的 targets（防止写进其他嵌套键被某个 handler 误读）
+    只收集非空字符串，不做执行器默认回退（回退到 plan.targets 由计划级 targets 覆盖）。
+    """
+    found: set[str] = set()
+
+    def visit(node, depth=0):
+        if depth > 8 or not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            if key == "targets":
+                items = value if isinstance(value, (list, tuple)) else [value]
+                for item in items or []:
+                    text = str(item or "").strip()
+                    if text:
+                        found.add(text)
+            elif isinstance(value, dict):
+                visit(value, depth + 1)
+
+    visit(raw_params or {})
+    return found
+
+
+def collect_step_targets(steps: list[dict] | None, plan_targets: list[str] | None = None) -> list[str]:
+    """计划授权目标面 = 计划级 targets ∪ 所有步骤任何位置声明的 targets。"""
+    collected = {str(t).strip() for t in (plan_targets or []) if str(t or "").strip()}
+    for step in steps or []:
+        if isinstance(step, dict):
+            collected |= _step_declared_targets(step.get("parameters") or {})
+    return sorted(collected)
+
+
 def _normalize_steps(steps: list[dict]) -> list[dict]:
-    """规范化步骤列表：step_key 去重、依赖引用校验、按输入顺序保留。"""
+    """规范化步骤列表：step_key 去重、类型白名单、依赖引用与无环校验。"""
     if not isinstance(steps, list) or not steps:
         raise PlanValidationError("执行计划必须包含至少一个步骤")
 
@@ -137,11 +184,25 @@ def _normalize_steps(steps: list[dict]) -> list[dict]:
         action_type = str(raw.get("action_type") or "").strip()
         if not action_type:
             raise PlanValidationError(f"步骤 {step_key} 缺少 action_type")
+        if action_type not in SUPPORTED_ACTION_TYPES:
+            raise PlanValidationError(f"步骤 {step_key} 使用了不支持的 action_type: {action_type}")
+        raw_deps = raw.get("dependencies")
+        if raw_deps is None:
+            raw_deps = []
+        if not isinstance(raw_deps, (list, tuple)) or any(not isinstance(d, str) or not d.strip() for d in raw_deps):
+            raise PlanValidationError(f"步骤 {step_key} 的 dependencies 必须是非空字符串数组")
+        if len(set(raw_deps)) != len(raw_deps):
+            raise PlanValidationError(f"步骤 {step_key} 的 dependencies 存在重复")
+        if step_key in raw_deps:
+            raise PlanValidationError(f"步骤 {step_key} 不能依赖自身")
+        params = raw.get("parameters")
+        if params is not None and not isinstance(params, dict):
+            raise PlanValidationError(f"步骤 {step_key} 的 parameters 必须是对象")
         normalized.append({
             "step_key": step_key,
             "action_type": action_type,
-            "parameters": dict(raw.get("parameters") or {}),
-            "dependencies": list(raw.get("dependencies") or []),
+            "parameters": dict(params or {}),
+            "dependencies": list(raw_deps),
         })
 
     for step in normalized:
@@ -150,6 +211,24 @@ def _normalize_steps(steps: list[dict]) -> list[dict]:
                 raise PlanValidationError(
                     f"步骤 {step['step_key']} 依赖不存在的步骤: {dep}"
                 )
+    # Kahn 拓扑排序检测环（保留原始步骤顺序，仅检测）。
+    indegree = {s["step_key"]: len(s["dependencies"]) for s in normalized}
+    dependents: dict[str, list[str]] = {s["step_key"]: [] for s in normalized}
+    for s in normalized:
+        for dep in s["dependencies"]:
+            dependents[dep].append(s["step_key"])
+    queue = [k for k, v in indegree.items() if v == 0]
+    visited = 0
+    while queue:
+        key = queue.pop()
+        visited += 1
+        for nxt in dependents[key]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                queue.append(nxt)
+    if visited != len(normalized):
+        cyclic = sorted(k for k, v in indegree.items() if v > 0)
+        raise PlanValidationError(f"步骤依赖存在环: {cyclic}")
     return normalized
 
 
@@ -197,6 +276,26 @@ def step_approval_details(action_type: str, parameters: dict | None, default_tar
             "minutes": int(minutes) if minutes else None,
             "note": "将从 Matrix 房间拉取该发送者最新媒体附件入库；package_name 由执行时回填到后续 RELEASE 步骤",
         }
+    from app.services.kernel_security import KERNEL_ACTION_TYPES
+
+    if action_type in KERNEL_ACTION_TYPES:
+        # 内核步骤参数在建单时已由 normalize_kernel_parameters 扁平冻结（含 targets）。
+        # 为兼容历史 ORM 结构仍按两级合并读取。
+        nested = params.get("action_parameters")
+        merged = {**nested, **params} if isinstance(nested, dict) else dict(params)
+        detail = {
+            "action_type": action_type,
+            "cve_id": merged.get("cve_id") or "CVE-2026-145930",
+            "targets": list(merged.get("targets") or default_targets or []),
+        }
+        for key in (
+            "packages", "unload_if_unused", "reboot_timeout_seconds", "old_kernel",
+            "require_mitigation", "owner", "compensating_control", "reason", "due_at",
+            "drain_confirmed_by", "not_before", "not_after", "allow_dkms_rebuild",
+        ):
+            if key in merged:
+                detail[key] = merged[key]
+        return detail
     return {}
 
 
@@ -398,7 +497,8 @@ class ExecutionPlanService:
         # 幂等复用前也校验——环境绑定在计划创建后可能收紧，老 PENDING
         # 计划若已越界，复用时同样拒绝（不静默放行历史计划）。
         validate_targets_in_environment(
-            self.db, system_name, environment, targets or [], phase="prepare",
+            self.db, system_name, environment,
+            collect_step_targets(manifest.get("steps") or [], targets or []), phase="prepare",
         )
 
         # 幂等：相同 digest 的 PENDING_APPROVAL 计划已存在则直接返回
@@ -495,7 +595,8 @@ class ExecutionPlanService:
         stored_context = m.get("message_context")
         if not isinstance(stored_context, dict):
             return False
-        current_digest = compute_plan_digest(
+        try:
+            current_digest = compute_plan_digest(
             content_sha256=stored_context["content_sha256"],
             system_name=m.get("system_name") or plan.system_name or "",
             service_name=m.get("service_name") or plan.service_name,
@@ -507,6 +608,8 @@ class ExecutionPlanService:
             routing_ticket_digest=m.get("routing_ticket_digest") or plan.routing_ticket_digest or "",
             message_context=stored_context,
         )
+        except (PlanValidationError, ValueError, TypeError, KeyError):
+            return False
         return current_digest == plan.plan_digest
 
     def consume(
@@ -567,6 +670,14 @@ class ExecutionPlanService:
         # 被加入 authorized_keys），否则过期授权下受益人会被误放行。未绑定临时授权
         # 时，仅当消费方是配置的原始审批人（在 authorized_keys 中）才放行，
         # 否则拒绝（防止非审批人申请人自批）。
+        from app.services.kernel_security import KERNEL_ACTION_TYPES
+        if any(str(step.action_type or "").upper() in KERNEL_ACTION_TYPES for step in plan.steps):
+            if plan.temporary_grant_id:
+                self.last_consume_error = "内核变更禁止使用临时自审批授权，需独立审批人批准"
+                return None
+            if _request_actor_key(plan) == context.actor_key:
+                self.last_consume_error = "内核变更必须由独立审批人批准（请求人不能自批）"
+                return None
         if _request_actor_key(plan) == context.actor_key:
             if plan.temporary_grant_id:
                 from app.services.temporary_approval import TemporaryApprovalService
@@ -634,7 +745,9 @@ class ExecutionPlanService:
         try:
             validate_targets_in_environment(
                 self.db, plan.system_name or "", plan.environment or "",
-                plan.targets or [], phase="execute",
+                collect_step_targets(
+                    (plan.manifest or {}).get("steps") or [], plan.targets or []
+                ), phase="execute",
             )
         except EnvironmentTargetViolation as exc:
             plan.status = "REJECTED"

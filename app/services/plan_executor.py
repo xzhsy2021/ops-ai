@@ -132,7 +132,7 @@ def _service_control_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: S
         # 系统级计划（resolve 未命中服务级路由）时按包名前缀推断服务，
         # 推断仅在 OPS 配置内的服务名中匹配（不臆测）
         service_name = _infer_service_from_steps(plan, plan.steps, db)
-    targets = _pick_step_param(params, "targets") or plan.targets or []
+    targets = _step_targets(plan, params)
     compose_service = _pick_step_param(params, "compose_service") or ""
     env = _pick_step_param(params, "env")
     compose_args = _pick_step_param(params, "compose_args")
@@ -371,6 +371,7 @@ def _package_cleanup_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: S
     params = step.parameters or {}
     payload = {
         "action_parameters": params.get("action_parameters", {}),
+        "targets": _step_targets(plan, params),
     }
     return execute_package_cleanup(db, payload, operator=plan.approved_by or "system")
 
@@ -518,6 +519,36 @@ def _release_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) 
     return execute_release(db, payload, operator=plan.approved_by or "system", package_name=package_name)
 
 
+def _kernel_action_handler(plan: ExecutionPlan, step: ExecutionPlanStep, db: Session) -> dict[str, Any]:
+    """Kernel remediation step: only runs on an approved plan with an independent approver."""
+    from app.services.approval_executor import MultiTargetExecutionError
+    from app.services.kernel_remediation import (
+        assert_independent_kernel_plan,
+        execute_kernel_action,
+        record_kernel_exception,
+    )
+
+    assert_independent_kernel_plan(plan)
+    action_type = str(step.action_type or "").strip().upper()
+    params = dict(step.parameters or {})
+    # parameters 顶层与 action_parameters 两处都接受；后者用于兼容旧约定。
+    nested = params.pop("action_parameters", None)
+    if isinstance(nested, dict):
+        params = {**nested, **params}
+    targets = _step_targets(plan, step.parameters or {})
+    if not targets:
+        raise ValueError(f"{action_type} 操作需要至少一个目标服务器")
+    if action_type == "KERNEL_EXCEPTION":
+        return record_kernel_exception(db, plan.approved_by or "system", {**params, "targets": targets})
+    try:
+        return execute_kernel_action(
+            db, action_type, params, targets,
+            operator=plan.approved_by or "system", plan_id=plan.id, step_key=step.step_key,
+        )
+    except MultiTargetExecutionError:
+        raise
+
+
 STEP_HANDLERS: dict[str, StepHandler] = {
     "SERVICE_CONTROL": _service_control_handler,
     "HEALTH_CHECK": _health_check_handler,
@@ -527,6 +558,13 @@ STEP_HANDLERS: dict[str, StepHandler] = {
     "PACKAGE_CLEANUP": _package_cleanup_handler,
     "FILE_UPLOAD": _file_upload_handler,
     "MATRIX_PULL": _matrix_pull_handler,
+    "TLS_MITIGATE": _kernel_action_handler,
+    "KERNEL_INSTALL": _kernel_action_handler,
+    "HOST_REBOOT": _kernel_action_handler,
+    "KERNEL_VERIFY": _kernel_action_handler,
+    "KERNEL_ROLLBACK": _kernel_action_handler,
+    "MITIGATION_REMOVE": _kernel_action_handler,
+    "KERNEL_EXCEPTION": _kernel_action_handler,
 }
 
 
@@ -563,6 +601,50 @@ class PlanExecutor:
         if plan.status == "PENDING_APPROVAL":
             return plan
         if plan.status in ("SUCCEEDED", "FAILED", "PARTIAL_FAILED", "REJECTED", "EXPIRED"):
+            return plan
+
+        # P0 执行前硬闸：与 prepare/consume 同一套规则，基于数据库中的真实步骤
+        # 重新规范化（动作白名单、依赖存在且无环），并聚合计划级与所有嵌套步骤
+        # targets 做环境隔离校验。拒绝时不置 RUNNING、不创建 job、不调用任何 handler。
+        from app.services.execution_plan import (
+            SUPPORTED_ACTION_TYPES,
+            PlanValidationError,
+            _normalize_steps,
+            _step_declared_targets,
+            validate_targets_in_environment,
+        )
+        raw_for_check = [
+            {
+                "step_key": s.step_key,
+                "action_type": s.action_type,
+                "parameters": s.parameters or {},
+                "dependencies": s.dependencies or [],
+            }
+            for s in plan.steps
+        ]
+        manifest_steps = (plan.manifest or {}).get("steps") or []
+        if manifest_steps and len(manifest_steps) != len(raw_for_check):
+            plan.failure_reason = "执行被拒绝：存储的 manifest 步骤数与计划步骤数不一致"
+            self.db.commit()
+            return plan
+        try:
+            normalized = _normalize_steps(raw_for_check)
+            _normalize_steps(manifest_steps) if manifest_steps else None
+            if any(s.action_type not in SUPPORTED_ACTION_TYPES for s in plan.steps):
+                raise PlanValidationError("包含不支持的步骤类型")
+            aggregate = set()
+            for raw in raw_for_check:
+                aggregate |= _step_declared_targets(raw.get("parameters") or {})
+            for m in manifest_steps or []:
+                if isinstance(m, dict):
+                    aggregate |= _step_declared_targets(m.get("parameters") or {})
+            aggregate |= {str(t).strip() for t in (plan.targets or []) if str(t or "").strip()}
+            validate_targets_in_environment(
+                self.db, plan.system_name or "", plan.environment or "", sorted(aggregate), phase="execute"
+            )
+        except (PlanValidationError, ValueError) as exc:
+            plan.failure_reason = str(exc)
+            self.db.commit()
             return plan
 
         if plan.status == "RUNNING":
@@ -610,7 +692,15 @@ class PlanExecutor:
         self.db.commit()
         self.db.refresh(plan)
 
-        continue_on_error = bool((plan.policy or {}).get("continue_on_error", False))
+        # Kernel remediation is fail-fast by construction: a failed install,
+        # reboot or health gate must stop the plan before the next host/step.
+        from app.services.kernel_security import KERNEL_ACTION_TYPES
+
+        has_kernel_step = any(str(getattr(s, "action_type", "") or "").strip().upper() in KERNEL_ACTION_TYPES for s in (plan.steps or []))
+        if has_kernel_step and bool((plan.policy or {}).get("continue_on_error", False)):
+            plan.policy = {**(plan.policy or {}), "continue_on_error": False}
+            self.db.commit()
+        continue_on_error = False if has_kernel_step else bool((plan.policy or {}).get("continue_on_error", False))
         by_key = {s.step_key: s for s in plan.steps}
 
         try:

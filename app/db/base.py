@@ -127,6 +127,11 @@ _MIGRATIONS = [
         "column": "ssh_remote_bind_host",
         "sql": "ALTER TABLE database_connections ADD COLUMN ssh_remote_bind_host VARCHAR(255)",
     },
+    {
+        "table": "inspection_tier_schedules",
+        "column": "include_security_daily",
+        "sql": "ALTER TABLE inspection_tier_schedules ADD COLUMN include_security_daily BOOLEAN DEFAULT 0",
+    },
 ]
 
 

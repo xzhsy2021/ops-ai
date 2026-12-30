@@ -42,6 +42,13 @@ from app.db.models import (
 log = logging.getLogger("inspection.dispatcher")
 
 
+def internal_dispatcher_enabled() -> bool:
+    """OPS 应用启动时是否启用内部 tier 调度线程（默认关闭）。"""
+    import os
+
+    return str(os.getenv("OPS_TIER_DISPATCHER", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # 工具函数
 # ──────────────────────────────────────────────────────────────────────────
@@ -149,8 +156,21 @@ def evaluate_thresholds(issues: List[Any], thresholds: Dict[str, Any]) -> Tuple[
 # 单个 tier 执行
 # ──────────────────────────────────────────────────────────────────────────
 
-def execute_tier(schedule: InspectionTierSchedule) -> Dict[str, Any]:
-    """执行一个 tier，返回执行结果 dict。"""
+def execute_tier(
+    schedule: InspectionTierSchedule,
+    *,
+    job_id: str = "",
+    created_by: str = "",
+    include_security_daily: Optional[bool] = None,
+    report_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """执行一个 tier，返回执行结果 dict。
+
+    默认行为供内部调度器使用（自行创建一个 inspection_tier 任务）。
+    外部应用通过统一任务中心触发时传入已入队的 job_id：复用该任务写进度、
+    不重复创建任务，成功/失败由 job_service 收口；同时可强制合并每日安全日报
+    并指定报告日期。
+    """
     log.info(
         "▶ tier=%s name=%s cron=%s starting",
         schedule.tier, schedule.name, schedule.cron_expression,
@@ -190,51 +210,65 @@ def execute_tier(schedule: InspectionTierSchedule) -> Dict[str, Any]:
     log.info("  servers=%d categories=%s", len(servers), cat_codes)
 
     started = _utcnow()
-    # 创建统一任务中心 job，让巡检概览/工作台能实时看到进度
-    job_id = ""
-    try:
-        from uuid import uuid4
-
-        job_db = SessionLocal()
+    # 外部调用复用统一任务中心已创建的任务；内部调度才自行创建 inspection_tier 任务。
+    external_job_id = str(job_id or "").strip()
+    own_job_id = ""
+    if not external_job_id:
         try:
-            job = OperationJob(
-                id=uuid4().hex,
-                job_type="inspection_tier",
-                source="scheduler",
-                source_tool=f"tier:{schedule.tier}",
-                title=f"安全巡检 {schedule.tier}（{schedule.name}）",
-                status="running",
-                progress=1,
-                risk_level="medium",
-                operator="system",
-                target=schedule.name or schedule.tier,
-                request_json={"tier": schedule.tier, "schedule_id": schedule.id},
-                result_json={"progress": {"total_servers": len(servers), "completed_servers": 0}},
-                created_at=started,
-                started_at=started,
-                updated_at=started,
-            )
-            job_db.add(job)
-            job_db.commit()
-            job_id = job.id
-            log.info("  created job_id=%s", job_id)
-        finally:
-            job_db.close()
-    except Exception as exc:
-        log.warning("  failed to create OperationJob: %s", exc)
-        job_id = ""
+            from uuid import uuid4
+
+            job_db = SessionLocal()
+            try:
+                job = OperationJob(
+                    id=uuid4().hex,
+                    job_type="inspection_tier",
+                    source="scheduler",
+                    source_tool=f"tier:{schedule.tier}",
+                    title=f"安全巡检 {schedule.tier}（{schedule.name}）",
+                    status="running",
+                    progress=1,
+                    risk_level="medium",
+                    operator="system",
+                    target=schedule.name or schedule.tier,
+                    request_json={"tier": schedule.tier, "schedule_id": schedule.id},
+                    result_json={"progress": {"total_servers": len(servers), "completed_servers": 0}},
+                    created_at=started,
+                    started_at=started,
+                    updated_at=started,
+                )
+                job_db.add(job)
+                job_db.commit()
+                own_job_id = job.id
+                log.info("  created job_id=%s", own_job_id)
+            finally:
+                job_db.close()
+        except Exception as exc:
+            log.warning("  failed to create OperationJob: %s", exc)
+            own_job_id = ""
+    job_id = external_job_id or own_job_id
 
     try:
         # 懒导入避免循环依赖
         from app.services.inspection_center import run_servers_batch_inspection
 
         timeout_sec = int((schedule.timeout_minutes or 60) * 60)
-        batch_result = run_servers_batch_inspection(
-            SessionLocal(),
+        merge_security_daily = (
+            bool(include_security_daily)
+            if include_security_daily is not None
+            else bool(getattr(schedule, "include_security_daily", False))
+        )
+        sec_report_date = str(report_date).strip() if report_date else None
+        if merge_security_daily and not sec_report_date:
+            try:
+                _tz = ZoneInfo(schedule.timezone or "Asia/Shanghai")
+            except Exception:
+                _tz = ZoneInfo("Asia/Shanghai")
+            sec_report_date = datetime.now(_tz).strftime("%Y-%m-%d")
+        batch_kwargs = dict(
             server_ids=[s.id for s in servers],
             categories=cat_codes,
             trigger_type=schedule.tier.upper(),  # DAILY / WEEKLY / MONTHLY
-            created_by=f"tier:{schedule.tier}",
+            created_by=created_by or f"tier:{schedule.tier}",
             generate_report=False,                # 报告由后续 reporter 异步生成
             concurrency=max(20, int(schedule.concurrency or 20)),
             command_timeout_seconds=min(120, max(10, timeout_sec // max(1, len(cat_codes) or 1))),
@@ -243,6 +277,11 @@ def execute_tier(schedule: InspectionTierSchedule) -> Dict[str, Any]:
             all_servers=False,
             job_id=job_id,
         )
+        if merge_security_daily:
+            batch_kwargs["include_security_daily"] = True
+            batch_kwargs["security_report_date"] = sec_report_date
+        batch_result = run_servers_batch_inspection(SessionLocal(), **batch_kwargs)
+        security_daily = batch_result.get("security_daily") if merge_security_daily else None
         # batch_result 是 dict（来自 run_servers_batch_inspection）
         # 它返回一个 "runs" 列表（每个 run 一台 server）+ summary
         runs = batch_result.get("runs") or []
@@ -278,8 +317,11 @@ def execute_tier(schedule: InspectionTierSchedule) -> Dict[str, Any]:
             "started_at": started.isoformat(),
             "finished_at": _utcnow().isoformat(),
         }
+        if security_daily is not None:
+            result["security_daily"] = security_daily
+            result["security_report_date"] = sec_report_date
         # 更新任务中心 job 完成状态
-        if job_id:
+        if own_job_id:
             try:
                 job_db = SessionLocal()
                 try:
@@ -300,6 +342,8 @@ def execute_tier(schedule: InspectionTierSchedule) -> Dict[str, Any]:
                                 "current_phase": "finished",
                             },
                         }
+                        if security_daily is not None:
+                            job.result_json["security_daily"] = security_daily
                         job.finished_at = _utcnow()
                         job.updated_at = _utcnow()
                         job_db.commit()
@@ -315,7 +359,7 @@ def execute_tier(schedule: InspectionTierSchedule) -> Dict[str, Any]:
         return result
     except Exception as exc:  # noqa
         log.exception("  ✗ tier failed: %s", exc)
-        if job_id:
+        if own_job_id:
             try:
                 job_db = SessionLocal()
                 try:
@@ -332,6 +376,9 @@ def execute_tier(schedule: InspectionTierSchedule) -> Dict[str, Any]:
                     job_db.close()
             except Exception:
                 pass
+        elif external_job_id:
+            # 外部统一任务中心的任务由 job_service 标记失败并保留错误信息。
+            raise
         return {
             "status": "failed",
             "error": str(exc),

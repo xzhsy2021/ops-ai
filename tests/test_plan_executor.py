@@ -154,6 +154,8 @@ def test_dependency_failure_marks_dependents_skipped(db):
 
 def test_partial_failed_when_independent_step_completed(db):
     """continue_on_error=True 时，失败的独立步骤 + 成功的独立步骤 → PARTIAL_FAILED。"""
+    from app.services.execution_plan import PlanValidationError
+
     def ok(plan, step, db):
         return {"ok": True}
 
@@ -161,11 +163,18 @@ def test_partial_failed_when_independent_step_completed(db):
         raise RuntimeError("boom")
 
     steps = [
-        {"step_key": "floppy", "action_type": "FLOPPY", "parameters": {}, "dependencies": []},
+        {"step_key": "floppy", "action_type": "FLOPPY", "parameters": {"targets": ["s1"]}, "dependencies": []},
         {"step_key": "health", "action_type": "HEALTH_CHECK", "parameters": {}, "dependencies": []},
     ]
-    plan = _prepare(db, "partial", steps=steps, policy={"continue_on_error": True, "max_retries": 0})
-    executor = PlanExecutor(db, handlers={"FLOPPY": fail, "HEALTH_CHECK": ok})
+    with pytest.raises(PlanValidationError):
+        _prepare(db, "partial", steps=steps, policy={"continue_on_error": True, "max_retries": 0})
+
+    supported = [
+        {"step_key": "floppy", "action_type": "SERVICE_CONTROL", "parameters": {}, "dependencies": []},
+        {"step_key": "health", "action_type": "HEALTH_CHECK", "parameters": {}, "dependencies": []},
+    ]
+    plan = _prepare(db, "partial-supported", steps=supported, policy={"continue_on_error": True, "max_retries": 0})
+    executor = PlanExecutor(db, handlers={"SERVICE_CONTROL": fail, "HEALTH_CHECK": ok})
     result = executor.execute(plan.id)
 
     assert result.status == "PARTIAL_FAILED"
@@ -239,19 +248,15 @@ def test_each_step_transitions_running_then_succeeded(db):
 
 
 def test_unknown_step_type_fails_plan(db):
-    """未知步骤类型使计划 FAILED，后续步骤不再执行。"""
+    """未知步骤类型在 prepare 阶段即被拒绝，不能进入审批或执行。"""
+    from app.services.execution_plan import PlanValidationError
+
     steps = [
         {"step_key": "mystery", "action_type": "NO_SUCH_TYPE", "parameters": {}, "dependencies": []},
         {"step_key": "later", "action_type": "HEALTH_CHECK", "parameters": {}, "dependencies": []},
     ]
-    plan = _prepare(db, "unknown", steps=steps)
-    executor = PlanExecutor(db, handlers=HANDLERS)
-    result = executor.execute(plan.id)
-
-    assert result.status == "FAILED"
-    assert result.steps[0].status == "FAILED"
-    assert "未知" in (result.steps[0].error_message or "") or "NO_SUCH_TYPE" in (result.steps[0].error_message or "")
-    assert result.steps[1].status == "PENDING"
+    with pytest.raises(PlanValidationError):
+        _prepare(db, "unknown", steps=steps)
 
 
 def test_succeeded_plan_is_not_reexecuted(db):

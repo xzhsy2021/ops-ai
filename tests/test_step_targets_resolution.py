@@ -146,12 +146,12 @@ def test_health_check_reads_nested_targets(monkeypatch, db):
     steps = [{
         "step_key": "health",
         "action_type": "HEALTH_CHECK",
-        "parameters": {"action_parameters": {"targets": ["s9"]}},
+        "parameters": {"action_parameters": {"targets": ["s1"]}},
         "dependencies": [],
     }]
     plan = _prepare(db, "nested-health", steps)
     PlanExecutor(db).execute(plan.id)
-    assert captured.get("server") == "s9"
+    assert captured.get("server") == "s1"
 
 
 # ── 审批回执：目标必须显示真实值 ────────────────────────────────────
@@ -232,4 +232,3 @@ def test_normalize_keeps_top_level_file_upload_targets_untouched():
     }]
     normalized = _normalize_matrix_pull_steps(steps, _mctx(), {"targets": ["plan"]})
     assert normalized[0]["parameters"]["targets"] == ["top"]
-

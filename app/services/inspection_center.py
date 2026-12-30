@@ -4713,6 +4713,40 @@ def reap_stale_inspection_runs(db: Session, *, stale_after_seconds: Optional[int
     return reaped
 
 
+def _collect_security_daily_in_session(
+    db: Session, session: "_InspectionRemoteSession", server_name: str,
+    report_date: str, *, timeout_seconds: int,
+) -> Dict[str, Any]:
+    """在同一次巡检 SSH 会话内追加每日安全日报采集（不新建连接）。
+
+    返回安全日报采集结果 dict（同时已落库 SecurityDailyReport/SecurityRisk）。
+    失败/超时只体现在返回 dict 中，不抛出，不影响常规巡检项结果。
+    """
+    from app.services import security_daily as _sd
+
+    def _run(cmd: str, timeout: int = timeout_seconds) -> Dict[str, Any]:
+        return session.run(cmd, timeout=timeout)
+
+    fetched = _sd.read_daily_markdown_via(_run, report_date, timeout=timeout_seconds)
+    server_cfg: Any = None
+    try:
+        from app.domain.inventory import inventory as _inventory
+        server_cfg = _inventory.get_server(server_name)
+    except Exception:
+        server_cfg = None
+    if not isinstance(server_cfg, dict) or not (server_cfg.get("name") or server_cfg.get("id")):
+        server_cfg = {"name": server_name, "id": server_name}
+    result = _sd.collect_server_report_from_fetched(
+        db, server_cfg, report_date, fetched, thresholds=None, persist_risks=True,
+    )
+    try:
+        result = dict(result)
+        result.setdefault("report_date", report_date)
+    except Exception:
+        pass
+    return result
+
+
 def execute_server_inspection_run(
     db: Session,
     *,
@@ -4721,6 +4755,8 @@ def execute_server_inspection_run(
     categories: Optional[List[str]] = None,
     command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
     run_timeout_seconds: int = DEFAULT_RUN_TIMEOUT_SECONDS,
+    include_security_daily: bool = False,
+    security_report_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     try:
         run = db.query(InspectionRun).filter(InspectionRun.id == run_id).first()
@@ -4745,6 +4781,8 @@ def execute_server_inspection_run(
         # 同一次巡检的所有巡检项复用同一条 SSH 登录连接（每项仍是独立 exec），
         # 巡检结束/提前返回/异常时由 with 统一关闭；单条命令超时或异常后
         # _InspectionRemoteSession 会断开连接，下一项自动重新建连。
+        sec_daily_result: Optional[Dict[str, Any]] = None
+        sec_report_date = security_report_date or datetime.now().strftime("%Y-%m-%d")
         with _InspectionRemoteSession(sid) as session:
             for spec in specs:
                 elapsed = time.monotonic() - started_monotonic
@@ -4762,7 +4800,44 @@ def execute_server_inspection_run(
                 else:
                     result = _session_remote_check(session, spec, timeout_seconds=cmd_timeout, thresholds=thresholds)
                 _finish_progress_item(db, run, step, result)
+            # 每日定时巡检：常规巡检项正常跑完后，在同一会话上追加安全日报采集。
+            # 失败隔离：任何异常只记录到 run.metadata_json，不影响巡检结论/状态。
+            if include_security_daily:
+                try:
+                    sec_remaining = run_timeout - (time.monotonic() - started_monotonic)
+                    if sec_remaining <= 0:
+                        sec_daily_result = {
+                            "server": sid, "report_date": sec_report_date, "ok": False,
+                            "status": "skipped",
+                            "error": "巡检总时长预算已用尽，跳过安全日报采集",
+                        }
+                    else:
+                        sec_timeout = max(5, min(int(cmd_timeout), int(sec_remaining)))
+                        sec_daily_result = _collect_security_daily_in_session(
+                            db, session, sid, sec_report_date, timeout_seconds=sec_timeout,
+                        )
+                except Exception as sec_exc:
+                    sec_daily_result = {
+                        "server": sid, "report_date": sec_report_date, "ok": False,
+                        "status": "error",
+                        "error": f"{type(sec_exc).__name__}: {sec_exc}",
+                    }
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
         run = _finalize_run(db, run)
+        if sec_daily_result is not None:
+            try:
+                meta = dict(run.metadata_json or {})
+                meta["security_daily"] = sec_daily_result
+                run.metadata_json = meta
+                db.commit()
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
     except Exception as exc:
         try:
             _append_progress(db, run, CheckResult("SYSTEM", "SERVER_INSPECTION_UNHANDLED_ERROR", "服务器巡检执行异常", "ERROR", "MEDIUM", f"巡检执行异常：{exc}", "检查服务器连接、后端日志和命令兼容性。", str(exc), source_type="ERROR"))
@@ -4788,7 +4863,7 @@ def run_server_inspection(
     return execute_server_inspection_run(db, run_id=run.id, server_id=server_id, categories=categories, command_timeout_seconds=command_timeout_seconds, run_timeout_seconds=run_timeout_seconds)
 
 
-def _run_one_server_in_new_session(*, server_id: str, categories: Optional[List[str]], trigger_type: str, created_by: str, generate_report: bool, command_timeout_seconds: int, run_timeout_seconds: int) -> Dict[str, Any]:
+def _run_one_server_in_new_session(*, server_id: str, categories: Optional[List[str]], trigger_type: str, created_by: str, generate_report: bool, command_timeout_seconds: int, run_timeout_seconds: int, include_security_daily: bool = False, security_report_date: Optional[str] = None) -> Dict[str, Any]:
     from app.db.base import SessionLocal
     db2 = SessionLocal()
     run_id = ""
@@ -4796,7 +4871,15 @@ def _run_one_server_in_new_session(*, server_id: str, categories: Optional[List[
         assert_server_inspectable(server_id)
         run = create_server_inspection_run(db2, server_id=server_id, categories=categories, trigger_type=trigger_type, created_by=created_by)
         run_id = run.id
-        result = execute_server_inspection_run(db2, run_id=run_id, server_id=server_id, categories=categories, command_timeout_seconds=command_timeout_seconds, run_timeout_seconds=run_timeout_seconds)
+        exec_kwargs: Dict[str, Any] = dict(
+            run_id=run_id, server_id=server_id, categories=categories,
+            command_timeout_seconds=command_timeout_seconds,
+            run_timeout_seconds=run_timeout_seconds,
+        )
+        if include_security_daily:
+            exec_kwargs["include_security_daily"] = True
+            exec_kwargs["security_report_date"] = security_report_date
+        result = execute_server_inspection_run(db2, **exec_kwargs)
         if generate_report:
             try:
                 result["report"] = generate_report_for_run(db2, result.get("run", {}).get("id", ""), fmt="md", created_by=created_by or "system").get("report")
@@ -4873,6 +4956,8 @@ def run_servers_batch_inspection(
     all_servers: bool = False,
     groups: Optional[List[str]] = None,
     job_id: str = "",
+    include_security_daily: bool = False,
+    security_report_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run read-only server inspection for multiple servers with bounded concurrency.
 
@@ -4949,19 +5034,20 @@ def run_servers_batch_inspection(
 
     for chunk in _chunked(unique_ids, effective_batch_size):
         with ThreadPoolExecutor(max_workers=min(effective_concurrency, len(chunk) or 1)) as pool:
-            futures = {
-                pool.submit(
-                    _run_one_server_in_new_session,
-                    server_id=sid,
-                    categories=categories,
-                    trigger_type=trigger_type,
-                    created_by=created_by,
+            def _submit(pool_obj, sid: str):
+                kwargs: Dict[str, Any] = dict(
+                    server_id=sid, categories=categories,
+                    trigger_type=trigger_type, created_by=created_by,
                     generate_report=generate_report,
                     command_timeout_seconds=cmd_timeout,
                     run_timeout_seconds=run_timeout,
-                ): sid
-                for sid in chunk
-            }
+                )
+                if include_security_daily:
+                    kwargs["include_security_daily"] = True
+                    kwargs["security_report_date"] = security_report_date
+                return pool_obj.submit(_run_one_server_in_new_session, **kwargs)
+
+            futures = {_submit(pool, sid): sid for sid in chunk}
             for future in as_completed(futures):
                 sid = futures[future]
                 try:
@@ -4971,8 +5057,32 @@ def run_servers_batch_inspection(
                 done_count += 1
                 _report_batch_progress()
 
+    security_daily_summary: Optional[Dict[str, Any]] = None
+    if include_security_daily:
+        try:
+            from app.services import security_daily as _sd
+            sec_report_date = security_report_date or datetime.now().strftime("%Y-%m-%d")
+            sec_results: List[Dict[str, Any]] = []
+            for r in results:
+                meta = ((r.get("run") or {}).get("metadata") or {})
+                sec = meta.get("security_daily")
+                if isinstance(sec, dict):
+                    sec_results.append(sec)
+            errored_sids = {e.get("server_id") for e in errors if e.get("server_id")}
+            seen_sids = {str(s.get("server") or "") for s in sec_results}
+            for sid in errored_sids:
+                if sid not in seen_sids:
+                    sec_results.append({"server": sid, "report_date": sec_report_date,
+                                        "ok": False, "status": "missing",
+                                        "error": "巡检执行失败，未采集安全日报"})
+            if sec_results:
+                security_daily_summary = _sd.aggregate_and_archive(
+                    db, sec_results, report_date=sec_report_date, created_by=created_by or "security_daily",
+                )
+        except Exception as exc:  # 归档失败不影响巡检结果
+            security_daily_summary = {"summary": {}, "archive": {"error": str(exc)}}
     skipped_count = len(resolved.get("skipped", []))
-    return {
+    out = {
         "summary": f"批量服务器巡检完成：在线/启用 {len(unique_ids)} 台，成功 {len(results)} 台，失败 {len(errors)} 台，跳过 {skipped_count} 台停用/离线服务器。",
         "total": resolved.get("total_requested", len(unique_ids) + skipped_count),
         "eligible": len(unique_ids),
@@ -4988,6 +5098,9 @@ def run_servers_batch_inspection(
         "results": results,
         "errors": errors,
     }
+    if include_security_daily:
+        out["security_daily"] = security_daily_summary
+    return out
 
 
 
